@@ -5,23 +5,50 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr
 from io import StringIO
 from pathlib import Path
+from secrets import token_hex
 from socket import create_connection
 import tempfile
-from threading import Barrier, Event
+from threading import Barrier, Event, Lock
 import unittest
 from unittest.mock import patch
 
 from flask import Flask
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.engine import URL
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.serving import make_server
 
-# Force the app onto a disposable in-memory database before SQLAlchemy initializes.
-with patch.dict(os.environ, {"STRUCTO_LOCAL_DB": "", "STRUCTO_SECRET_KEY": "", "STRUCTO_SECURE_COOKIES": ""}):
+with (
+    patch("structo_db.postgres_url", return_value=URL.create("sqlite")),
+    patch.dict(os.environ, {"STRUCTO_SECRET_KEY": "", "STRUCTO_SECURE_COOKIES": ""}),
+):
     from app import (
         AUTH_LIMIT, AUTH_WINDOW_SECONDS, ArtifactNamespace, DownloadedFile, LocalRequestHandler, User, active_sessions, app,
-        auth_attempts, db, init_local_db,
+        auth_attempts, db,
     )
+
+
+# SQLite's in-memory test connection is shared through request teardown.
+memory_request_lock = Lock()
+original_wsgi_app = app.wsgi_app
+
+
+def serialized_test_wsgi_app(environ, start_response):
+    with memory_request_lock:
+        return original_wsgi_app(environ, start_response)
+
+
+app.wsgi_app = serialized_test_wsgi_app
+
+
+def init_local_db():
+    db.create_all()
+    table = ArtifactNamespace.__table__
+    statement = insert(table).values(id=1, token=token_hex(16)).on_conflict_do_nothing(
+        index_elements=[table.c.id],
+    )
+    with db.engine.begin() as connection:
+        connection.execute(statement)
 
 
 OBJ = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
@@ -146,25 +173,15 @@ class SecureBaselineTests(unittest.TestCase):
 
         spec = importlib.util.spec_from_file_location("structo_archive_test", Path(app.root_path) / "app.py")
         isolated = importlib.util.module_from_spec(spec)
-        with (
-            patch.object(Flask, "auto_find_instance_path", return_value=str(instance)),
-            patch.dict(os.environ, {
-                "STRUCTO_LOCAL_DB": str(selected), "STRUCTO_SECRET_KEY": "", "STRUCTO_SECURE_COOKIES": "",
-            }),
-        ):
-            spec.loader.exec_module(isolated)
-
-        with isolated.app.app_context():
-            self.addCleanup(isolated.db.engine.dispose)
-            if os.name == "nt":
-                # Windows rejects a literal question mark in a filename.
-                with self.assertRaises(OperationalError):
-                    isolated.init_local_db()
-            else:
-                isolated.init_local_db()
-                self.assertTrue(selected.is_file())
-            self.assertEqual(Path(isolated.db.engine.url.database), selected)
-            self.assertFalse(isolated.db.engine.url.query)
+        for value in ("", f"sqlite:///{selected.as_posix()}", f"sqlite:///{archive.as_posix()}"):
+            with (
+                self.subTest(value=value),
+                patch.object(Flask, "auto_find_instance_path", return_value=str(instance)),
+                patch.dict(os.environ, {"STRUCTO_LOCAL_DB": str(selected), "STRUCTO_DATABASE_URL": value}),
+                self.assertRaisesRegex(RuntimeError, "STRUCTO_DATABASE_URL"),
+            ):
+                spec.loader.exec_module(isolated)
+        self.assertFalse(selected.exists())
         self.assertEqual(archive.read_bytes(), original)
 
     def test_local_pages_assets_and_disabled_proxy(self):
@@ -359,14 +376,15 @@ class SecureBaselineTests(unittest.TestCase):
         database = self.root.parent / "concurrent.sqlite"
         spec = importlib.util.spec_from_file_location("structo_file_test", Path(app.root_path) / "app.py")
         isolated = importlib.util.module_from_spec(spec)
-        with patch.dict(os.environ, {
-            "STRUCTO_LOCAL_DB": str(database), "STRUCTO_SECRET_KEY": "", "STRUCTO_SECURE_COOKIES": "",
-        }):
+        with (
+            patch("structo_db.postgres_url", return_value=URL.create("sqlite", database=str(database))),
+            patch.dict(os.environ, {"STRUCTO_SECRET_KEY": "", "STRUCTO_SECURE_COOKIES": ""}),
+        ):
             spec.loader.exec_module(isolated)
         with isolated.app.app_context():
             self.assertEqual(Path(isolated.db.engine.url.database), database)
             self.addCleanup(isolated.db.engine.dispose)
-            isolated.init_local_db()
+            init_local_db()
             isolated.db.session.add(isolated.User(
                 username="demo-owner",
                 email="demo-owner@example.invalid",

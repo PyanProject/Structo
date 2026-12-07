@@ -4,30 +4,40 @@
 
 ## Локальный запуск
 
+Используйте локальный PostgreSQL 17 и пустую базу для синтетических данных. В локальном `psql` с правами администратора создайте роль и базу. Команда `\password` запрашивает пароль интерактивно.
+
+```sql
+CREATE ROLE structo_demo LOGIN;
+\password structo_demo
+CREATE DATABASE structo_demo OWNER structo_demo;
+```
+
+Перед запуском задайте `STRUCTO_DATABASE_URL` в той же сессии PowerShell. Введите URL вида `postgresql+psycopg://structo_demo:<пароль>@127.0.0.1:5432/structo_demo`. Специальные символы в пароле должны быть закодированы для URL.
+
 ```powershell
+venv/structo-web/Scripts/python.exe -m pip install -r requirements-web.txt
+$structoUrl = Read-Host "STRUCTO_DATABASE_URL" -AsSecureString
+$env:STRUCTO_DATABASE_URL = [System.Net.NetworkCredential]::new('', $structoUrl).Password
+venv/structo-web/Scripts/python.exe -m alembic upgrade head
+venv/structo-web/Scripts/python.exe -m flask --app app bootstrap-admin --username demo-admin --email demo-admin@example.invalid
 venv/structo-web/Scripts/python.exe app.py
 ```
 
-Откройте `http://127.0.0.1:5003`. По умолчанию используется временная SQLite в памяти. Для сохранения синтетических данных задайте `STRUCTO_LOCAL_DB` с путём к отдельному файлу SQLite до запуска. Архивная база `instance/users.db` зарезервирована.
+Откройте `http://127.0.0.1:5003` и войдите с паролем, введённым при создании администратора. Схема создаётся и обновляется Alembic. Архивная SQLite `instance/users.db` зарезервирована.
 
-Для демонстрации входа создайте синтетического пользователя через Flask shell с отдельной базой разработки. Перед этой командой укажите тот же `STRUCTO_LOCAL_DB`, который использует локальный сервер.
+Для просмотра синтетического OBJ узнайте путь к каталогу пользователя через Flask shell в той же сессии PowerShell.
 
 ```powershell
 venv/structo-web/Scripts/python.exe -m flask --app app shell
 ```
 
 ```python
-from getpass import getpass
-from werkzeug.security import generate_password_hash
-from app import User, db, init_local_db, user_artifact_directory
-init_local_db()
-user = User(username="demo", email="demo@example.invalid", password=generate_password_hash(getpass(), method="pbkdf2:sha256"))
-db.session.add(user)
-db.session.commit()
+from app import User, user_artifact_directory
+user = User.query.filter_by(username="demo-admin").one()
 print(user_artifact_directory(user))
 ```
 
-Создайте выведенный каталог `instance/artifacts/<namespace>/<user_id>/` и скопируйте туда синтетический OBJ для тестовой учётной записи. Пространство имён хранится в SQLite. Каждый запуск с базой в памяти и каждый новый SQLite-файл получают своё пространство имён. Имя OBJ должно содержать латинские буквы, цифры, дефисы или подчёркивания и начинаться с буквы или цифры. Модель появится в личном кабинете. Конвертация сохраняет файлы в папку `converted` внутри каталога владельца. Three.js r128 загружается локально из `static/vendor`.
+Создайте выведенный каталог `instance/artifacts/<namespace>/<user_id>/` и скопируйте туда синтетический OBJ для тестовой учётной записи. Пространство имён создаётся миграцией и хранится в PostgreSQL. Имя OBJ должно содержать латинские буквы, цифры, дефисы или подчёркивания и начинаться с буквы или цифры. Модель появится в личном кабинете. Конвертация сохраняет файлы в папку `converted` внутри каталога владельца. Three.js r128 загружается локально из `static/vendor`.
 
 Ключ подписи сессий генерируется при запуске. Через `STRUCTO_SECRET_KEY` можно задать случайный ключ длиной от 32 байт. При перезапуске требуется повторный вход. Для loopback HTTPS можно включить флаг Secure через `STRUCTO_SECURE_COOKIES=1`. При штатном локальном HTTP используйте настройки по умолчанию. Веб-генерация, операции по email и оплата отключены.
 
@@ -41,11 +51,15 @@ CLI сохраняет OBJ в `output`. Для просмотра скопиру
 
 ## Проверки
 
+Для интеграционного теста создайте отдельную пустую базу PostgreSQL 17 с именем, оканчивающимся на `_test`. Например, выполните `CREATE DATABASE structo_demo_test OWNER structo_demo;` в локальном `psql`. Укажите её URL в `STRUCTO_TEST_DATABASE_URL`. Тест выполняет миграции и удаляет свою временную схему. При отсутствии переменной этот тест пропускается.
+
 ```powershell
+$structoTestUrl = Read-Host "STRUCTO_TEST_DATABASE_URL" -AsSecureString
+$env:STRUCTO_TEST_DATABASE_URL = [System.Net.NetworkCredential]::new('', $structoTestUrl).Password
 venv/structo-web/Scripts/python.exe -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-Регрессионные проверки используют SQLite в памяти и временные файлы с синтетическими данными. Устаревшие тестовые скрипты в корне не входят в этот запуск.
+Проверки предыдущего этапа используют SQLite в памяти и временные файлы с синтетическими данными. Устаревшие тестовые скрипты в корне не входят в этот запуск.
 
 Браузерные проверки используют Playwright и локально установленный Chrome в фоновом режиме. Для Microsoft Edge задайте `STRUCTO_BROWSER_CHANNEL=msedge`.
 

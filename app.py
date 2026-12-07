@@ -5,7 +5,7 @@ import os
 import re
 import stat
 from collections import defaultdict, deque
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from ipaddress import ip_address
 from pathlib import Path, PureWindowsPath
 from secrets import token_hex
@@ -13,15 +13,16 @@ from threading import Lock
 from time import monotonic
 from urllib.parse import urlsplit
 
+import click
 from flask import Flask, abort, g, jsonify, redirect, render_template, request, send_file, session, url_for
-from flask_sqlalchemy import SQLAlchemy
-from sqlalchemy.dialects.sqlite import insert
-from sqlalchemy.engine import URL
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import SQLAlchemyError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.serving import WSGIRequestHandler
 
 from model_converter import ModelConverter
+from structo_db import ArtifactNamespace, AuditEvent, DownloadedFile, User, db, postgres_url
 
 
 app = Flask(__name__, instance_relative_config=True, static_folder=None)
@@ -40,32 +41,11 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
     MAX_CONTENT_LENGTH=16 * 1024,
     SQLALCHEMY_ENGINE_OPTIONS={"hide_parameters": True},
+    SQLALCHEMY_DATABASE_URI=postgres_url(),
     ARTIFACT_ROOT=Path(app.instance_path) / "artifacts",
 )
 
-# Only a separate local development database is supported in this baseline.
-local_db = os.environ.get("STRUCTO_LOCAL_DB")
-if local_db:
-    db_file = Path(local_db).resolve()
-    backup = Path(app.instance_path) / "users.db"
-    if db_file == backup.resolve() or (db_file.exists() and backup.exists() and db_file.samefile(backup)):
-        raise RuntimeError("Выберите отдельный SQLite-файл для разработки")
-    app.config["SQLALCHEMY_DATABASE_URI"] = URL.create("sqlite", database=str(db_file))
-else:
-    app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite://"
-
-    # In-memory SQLite shares one connection across Flask-SQLAlchemy sessions.
-    # Hold the lock through Flask's teardown, when the session is rolled back or closed.
-    memory_request_lock = Lock()
-    flask_wsgi_app = app.wsgi_app
-
-    def serialized_wsgi_app(environ, start_response):
-        with memory_request_lock:
-            return flask_wsgi_app(environ, start_response)
-
-    app.wsgi_app = serialized_wsgi_app
-
-db = SQLAlchemy(app)
+db.init_app(app)
 AUTH_LIMIT = 5
 AUTH_WINDOW_SECONDS = 60
 auth_attempts = defaultdict(deque)
@@ -83,40 +63,35 @@ PUBLIC_ASSETS = {
 }
 
 
-class User(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    username = db.Column(db.String(150), unique=True, nullable=False)
-    password = db.Column(db.String(150), nullable=False)
-    email = db.Column(db.String(150), unique=True, nullable=False)
-    confirmed = db.Column(db.Integer, default=0)
-    confirmation_code = db.Column(db.Integer, default=0)
-    display_name = db.Column(db.String(150))
-    subscription = db.Column(db.Integer, default=1)
+@app.cli.command("bootstrap-admin")
+@click.option("--username", prompt=True)
+@click.option("--email", prompt=True)
+def bootstrap_admin(username, email):
+    """Create a synthetic administrator for the local demo."""
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,149}", username):
+        raise click.ClickException("Enter a demo username using letters, digits, dots, underscores or hyphens.")
+    if len(email) > 150 or not re.fullmatch(r"[a-zA-Z0-9._+-]+@example\.invalid", email):
+        raise click.ClickException("Enter a synthetic email at example.invalid.")
+    password = click.prompt("Password", hide_input=True, confirmation_prompt=True)
+    if not 12 <= len(password) <= 1024:
+        raise click.ClickException("Use a password of 12 to 1024 characters.")
 
-
-class DownloadedFile(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
-    filename = db.Column(db.String(150), nullable=False)
-    prompt = db.Column(db.String(500))
-    download_time = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
-
-
-class ArtifactNamespace(db.Model):
-    id = db.Column(db.Integer, primary_key=True)
-    token = db.Column(db.String(32), nullable=False)
-
-
-def init_local_db():
-    db.create_all()
-    # Keep the namespace with the database, including when its file is moved.
-    # Replacing a database at the same path creates a new namespace.
-    table = ArtifactNamespace.__table__
-    statement = insert(table).values(id=1, token=token_hex(16)).on_conflict_do_nothing(
-        index_elements=[table.c.id],
+    statement = (
+        insert(User)
+        .values(username=username, email=email, confirmed=1, role="admin",
+                password=generate_password_hash(password, method="pbkdf2:sha256"))
+        .on_conflict_do_nothing()
+        .returning(User.id)
     )
-    with db.engine.begin() as connection:
-        connection.execute(statement)
+    try:
+        with db.session.begin():
+            user_id = db.session.execute(statement).scalar_one_or_none()
+            if user_id is None:
+                raise click.ClickException("The username or email already exists.")
+            db.session.add(AuditEvent(user_id=user_id, action="admin_bootstrapped"))
+    except SQLAlchemyError:
+        raise click.ClickException("Database write failed. Check connectivity and apply Alembic migrations.") from None
+    click.echo("Administrator created.")
 
 
 def json_object():
@@ -250,6 +225,13 @@ def require_user():
     return g.user
 
 
+def require_admin():
+    user = require_user()
+    if user.role != "admin":
+        abort(403)
+    return user
+
+
 def safe_path(root, *parts):
     candidate = root.joinpath(*parts)
     try:
@@ -357,7 +339,7 @@ def auth():
         abort(400, description="Неизвестное действие")
     username = data.get("username")
     password = data.get("password")
-    if not isinstance(username, str) or not 1 <= len(username) <= 150:
+    if not isinstance(username, str) or not 1 <= len(username) <= 150 or "\x00" in username:
         abort(400, description="Укажите логин и пароль")
     if not isinstance(password, str) or not 1 <= len(password) <= 1024:
         abort(400, description="Укажите логин и пароль")
@@ -505,7 +487,7 @@ def change_password():
 def update_profile():
     user = require_user()
     name = json_object().get("display_name")
-    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 150:
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 150 or "\x00" in name:
         abort(400, description="Укажите отображаемое имя")
     user.display_name = name.strip()
     db.session.commit()
@@ -554,7 +536,7 @@ def convert_model(filename):
     if not isinstance(target_format, str) or target_format not in ModelConverter.SUPPORTED_FORMATS:
         abort(400, description="Неподдерживаемый формат")
     prompt = data.get("prompt", "Без описания")
-    if not isinstance(prompt, str) or len(prompt) > 500:
+    if not isinstance(prompt, str) or len(prompt) > 500 or "\x00" in prompt:
         abort(400, description="Некорректное описание модели")
     safe_path(source.parent, "converted")
     result = ModelConverter(source.parent).convert_model(source.name, target_format)
@@ -594,6 +576,4 @@ class LocalRequestHandler(WSGIRequestHandler):
 if __name__ == "__main__":
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
     app.logger.setLevel(logging.INFO)
-    with app.app_context():
-        init_local_db()
     app.run(host="127.0.0.1", port=5003, debug=False, request_handler=LocalRequestHandler)
