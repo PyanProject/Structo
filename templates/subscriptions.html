@@ -6,6 +6,7 @@
     <title>Structo - Подписки</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='subscriptions.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="{{ url_for('static', filename='js/structo.js') }}"></script>
 </head>
 <body>
     <div class="page-container">
@@ -15,8 +16,8 @@
             </div>
             <div class="header-right">
                 <div class="lang-selector">
-                    <button class="lang-btn" onclick="setSubsLanguage('ru')">RU</button>
-                    <button class="lang-btn" onclick="setSubsLanguage('en')">EN</button>
+                    <button class="lang-btn" data-action="subscription-language-ru">RU</button>
+                    <button class="lang-btn" data-action="subscription-language-en">EN</button>
                 </div>
                 <a href="/generate" class="btn-link">Генератор</a>
             </div>
@@ -60,7 +61,7 @@
             <div class="version">beta 1.1</div>
         </footer>
     </div>
-    <script>window.subscription = {{ subscription|default(1)|tojson }};</script>
+    <script nonce="{{ script_nonce }}">window.subscription = {{ subscription|default(1)|tojson }};</script>
     <script src="{{ url_for('static', filename='subscriptions.js') }}"></script>
 </body>
 </html> 

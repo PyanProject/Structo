@@ -40,26 +40,6 @@
             margin-bottom: 18px;
             width: 100%;
         }
-        .pay-label {
-            color: #aaa;
-            font-size: 1rem;
-            margin-bottom: 4px;
-        }
-        .pay-value {
-            font-size: 1.2rem;
-            font-weight: 600;
-            color: #fff;
-            margin-bottom: 10px;
-        }
-        .pay-comment {
-            font-size: 1rem;
-            color: #FF5E93;
-            background: #23232b;
-            border-radius: 8px;
-            padding: 8px 12px;
-            margin-top: 8px;
-            word-break: break-all;
-        }
         .back-btn {
             margin-top: 18px;
         }
@@ -81,13 +61,7 @@
                 <div class="pay-tariff">
                     {% if plan == 'pro' %}Профессиональный тариф (499₽/мес){% elif plan == 'business' %}Бизнес тариф (1999₽/мес){% else %}Тариф не выбран{% endif %}
                 </div>
-                <div class="pay-info">
-                    <div class="pay-label">Переведите сумму на карту по телефону (ВТБ банк):</div>
-                    <div class="pay-value">+7 977 425 64**</div>
-                    <div class="pay-label">Комментарий к платежу:</div>
-                    <div class="pay-comment">structo_{{ plan }}_{{ session['user_id'] if 'user_id' in session else 'guest' }}</div>
-                </div>
-                <div style="color:#aaa; font-size:0.98rem; text-align:center; margin-bottom:10px;">После оплаты напишите на <a href="https://t.me/alvttt" style="color:#FF5E93;">@alvttt</a> для активации подписки.</div>
+                <div class="pay-info">Оплата отключена в локальной версии.</div>
                 <a href="/subscriptions" class="back-btn">Назад к тарифам</a>
             </div>
         </main>

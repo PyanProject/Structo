@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="520" viewBox="0 0 720 520">
+  <defs>
+    <radialGradient id="background" cx="50%" cy="35%" r="71%">
+      <stop stop-color="#29214b"/>
+      <stop offset="1" stop-color="#0e1020"/>
+    </radialGradient>
+    <linearGradient id="mesh" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#dacaff"/>
+      <stop offset=".58" stop-color="#9875ff"/>
+      <stop offset="1" stop-color="#5943c3"/>
+    </linearGradient>
+    <filter id="shadow" x="-25%" y="-25%" width="150%" height="160%">
+      <feDropShadow dx="0" dy="21" stdDeviation="21" flood-color="#080611" flood-opacity=".75"/>
+    </filter>
+  </defs>
+  <rect width="720" height="520" fill="url(#background)"/>
+  <g filter="url(#shadow)">
+    <rect x="69" y="58" width="582" height="404" rx="17" fill="#19182c" stroke="#4c426b"/>
+    <path d="M69 100h582" stroke="#3b3456"/>
+    <circle cx="92" cy="80" r="4" fill="#9875ff"/>
+    <circle cx="107" cy="80" r="4" fill="#625285"/>
+    <circle cx="122" cy="80" r="4" fill="#403953"/>
+    <rect x="90" y="120" width="540" height="272" rx="8" fill="#111223" stroke="#302a49"/>
+    <path d="M360 308 253 349l107 42 107-42Z M288 335l107 42m-71-55 107 41m-107 14 107-42m-143 28 107-41" fill="none" stroke="#504876" opacity=".62"/>
+    <g stroke="url(#mesh)" stroke-width="2" stroke-linejoin="round">
+      <path d="m360 140 86 55-16 76-70 66-70-66-16-76Z" fill="#252041"/>
+      <path d="m360 140 42 63-42 61-42-61Z" fill="#574287"/>
+      <path d="m274 195 44 8 42 61-70 7Z" fill="#342855"/>
+      <path d="m446 195-44 8-42 61 70 7Z" fill="#423265"/>
+      <path d="m290 271 70-7 70 7-70 66Zm70-7v73m-42-134h84" fill="none"/>
+    </g>
+    <rect x="90" y="408" width="455" height="33" rx="7" fill="#131424" stroke="#3b3457"/>
+    <path d="M108 424h118" stroke="#9382b9" stroke-width="3" stroke-linecap="round"/>
+    <rect x="556" y="408" width="74" height="33" rx="7" fill="#6d4bdc"/>
+    <path d="M582 424h20m-7-7 7 7-7 7" fill="none" stroke="#f0e9ff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+</svg>

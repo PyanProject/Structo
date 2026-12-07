@@ -5,6 +5,7 @@ let generationInProgress = false;
 let modelPollingInterval = null; // Для периодических проверок статуса модели
 let progressInterval = null; // Для анимации прогресс-бара
 let lastGeneratedModelUrl = null; // Хранит URL последней сгенерированной модели
+let lastGeneratedPrompt = '';
 let lastDownloadUrl = null; // Хранит URL для скачивания последней модели
 
 // Идеи для промптов
@@ -40,97 +41,6 @@ document.addEventListener('DOMContentLoaded', function() {
     
     // Добавляем обработчики событий
     setupEventListeners();
-    
-    // Проверяем флаг автоматического обновления после завершения генерации
-    const generationCompleted = localStorage.getItem('generationCompleted');
-    if (generationCompleted === 'true') {
-        console.log('Обнаружен флаг завершенной генерации. Запрашиваем загрузку модели...');
-        
-        // Показываем индикатор загрузки
-        const progressContainer = document.getElementById('progress-container');
-        const progressText = document.getElementById('progress-text');
-        if (progressContainer && progressText) {
-            progressContainer.style.display = 'block';
-            progressText.textContent = 'Загрузка сгенерированной модели...';
-        }
-        
-        // Сначала удаляем флаг, чтобы избежать зацикливания
-        localStorage.removeItem('generationCompleted');
-        
-        // Запрашиваем текущий статус модели
-        fetch('/generation_progress')
-            .then(response => response.json())
-            .then(data => {
-                console.log('Получен статус модели после перезагрузки:', data);
-                
-                if (data && data.status === 'completed') {
-                    // Если есть filename, но нет file_ready, запускаем скачивание модели
-                    if (data.filename && !data.file_ready) {
-                        console.log('Модель сгенерирована, но не загружена на VDS. Инициируем загрузку...');
-                        const downloadUrl = `/proxy/download/${data.filename}`;
-                        
-                        fetch(downloadUrl)
-                            .then(response => response.json())
-                            .then(downloadData => {
-                                if (downloadData.status === 'success') {
-                                    console.log('Модель успешно загружена:', downloadData.vds_model_url);
-                                    
-                                    // Сохраняем URL модели и загружаем ее
-                                    localStorage.setItem('lastModelUrl', downloadData.vds_model_url);
-                                    const refreshedUrl = downloadData.vds_model_url + '?t=' + new Date().getTime();
-                                    loadModelWithRetry(refreshedUrl);
-                                    
-                                    // Настраиваем кнопку скачивания
-                                    if (downloadData.vds_download_url) {
-                                        localStorage.setItem('lastDownloadUrl', downloadData.vds_download_url);
-                                        const downloadBtn = document.getElementById('download-button');
-                                        
-                                        if (downloadBtn) downloadBtn.style.display = 'flex';
-                                    }
-                                    
-                                    // Скрываем прогресс
-                                    if (progressContainer) {
-                                        progressContainer.style.display = 'none';
-                                    }
-                                } else {
-                                    console.error('Ошибка при загрузке модели:', downloadData.message);
-                                    showError('Ошибка при загрузке модели: ' + downloadData.message);
-                                }
-                            })
-                            .catch(error => {
-                                console.error('Ошибка при запросе загрузки:', error);
-                                showError('Ошибка при загрузке модели');
-                            });
-                    } 
-                    // Если модель уже доступна на VDS
-                    else if (data.vds_model_url) {
-                        console.log('Модель уже доступна на VDS:', data.vds_model_url);
-                        
-                        // Загружаем модель напрямую
-                        localStorage.setItem('lastModelUrl', data.vds_model_url);
-                        const refreshedUrl = data.vds_model_url + '?t=' + new Date().getTime();
-                        loadModelWithRetry(refreshedUrl);
-                        
-                        // Настраиваем кнопку скачивания
-                        if (data.vds_download_url) {
-                            localStorage.setItem('lastDownloadUrl', data.vds_download_url);
-                            const downloadBtn = document.getElementById('download-button');
-                            
-                            if (downloadBtn) downloadBtn.style.display = 'flex';
-                        }
-                        
-                        // Скрываем прогресс
-                        if (progressContainer) {
-                            progressContainer.style.display = 'none';
-                        }
-                    }
-                }
-            })
-            .catch(error => {
-                console.error('Ошибка при получении статуса модели:', error);
-                showError('Ошибка при проверке статуса модели');
-            });
-    }
     
     // Проверяем доступность локального сервера генерации
     checkLocalServerAvailability();
@@ -223,28 +133,6 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     } catch (error) {
         console.error('Ошибка проверки авторизации:', error);
-    }
-    
-    // Проверяем текущий статус генерации (особенно важно при перезагрузке страницы)
-    try {
-        const response = await fetch('/generation_progress');
-        if (response.ok) {
-            const data = await response.json();
-            console.log('[DEBUG] Проверка статуса генерации при загрузке страницы:', data);
-            
-            // Если генерация завершена, но файл еще не загружен, инициируем автоматическое обновление
-            if (data.status === 'completed' && !data.file_ready && data.filename) {
-                console.log('[DEBUG] Генерация завершена, но модель не загружена. Запускаем автоматическую загрузку...');
-                
-                // Устанавливаем флаг и обновляем страницу через 1.5 секунды
-                localStorage.setItem('generationCompleted', 'true');
-                setTimeout(() => {
-                    window.location.reload();
-                }, 1500);
-            }
-        }
-    } catch (error) {
-        console.error('Ошибка проверки статуса генерации:', error);
     }
     
     // Скрываем анимацию загрузки через 3 секунды
@@ -459,114 +347,8 @@ function stopProgressSimulation(success) {
 
 // Функция для проверки и восстановления предыдущей генерации
 function checkForPreviousGeneration() {
-    const lastPrompt = localStorage.getItem('lastPrompt');
-    const lastModelUrl = localStorage.getItem('lastModelUrl');
-    const lastDownloadUrl = localStorage.getItem('lastDownloadUrl');
-    const generationStartTime = localStorage.getItem('generationStartTime');
-    const generationPhase = localStorage.getItem('generationPhase');
-    
-    // Также проверим, есть ли запущенная генерация
-    fetch('/generation_progress')
-        .then(response => response.json())
-        .then(data => {
-            console.log('Получен статус генерации:', data);
-            
-            // Если генерация завершена или в процессе
-            if (data && (data.status === 'completed' || data.status === 'generating')) {
-                // Если статус 'completed', но модель не загружена, автоматически обновляем страницу
-                if (data.status === 'completed' && data.filename && !data.file_ready) {
-                    console.log('Обнаружена завершенная генерация, но модель не загружена на VDS. Запускаем автоматическую загрузку...');
-                    
-                    // Показываем индикатор загрузки
-                    const progressContainer = document.getElementById('progress-container');
-                    const progressText = document.getElementById('progress-text');
-                    if (progressContainer && progressText) {
-                        progressContainer.style.display = 'block';
-                        progressText.textContent = 'Загрузка сгенерированной модели...';
-                    }
-                    
-                    // Запускаем процесс скачивания модели на VDS
-                    const downloadUrl = `/proxy/download/${data.filename}`;
-                    console.log('Отправляем запрос на скачивание модели:', downloadUrl);
-                    
-                    fetch(downloadUrl)
-                        .then(response => response.json())
-                        .then(downloadData => {
-                            if (downloadData.status === 'success') {
-                                console.log('Модель успешно скачана на VDS:', downloadData.vds_model_url);
-                                
-                                // Загружаем модель
-                                const modelUrl = downloadData.vds_model_url + '?t=' + new Date().getTime();
-                                loadModelWithRetry(modelUrl);
-                                
-                                // Сохраняем URL модели и URL для скачивания
-                                localStorage.setItem('lastModelUrl', downloadData.vds_model_url);
-                                localStorage.setItem('lastDownloadUrl', downloadData.vds_download_url);
-                                
-                                // Настраиваем кнопки скачивания
-                                const downloadBtn = document.getElementById('download-button');
-                                if (downloadBtn) downloadBtn.style.display = 'flex';
-                            } else {
-                                console.error('Ошибка при скачивании модели на VDS:', downloadData.message);
-                                showError('Ошибка при скачивании модели: ' + downloadData.message);
-                            }
-                        })
-                        .catch(error => {
-                            console.error('Ошибка при запросе скачивания:', error);
-                            showError('Ошибка при запросе скачивания модели');
-                        });
-                }
-                // Если генерация в процессе, отображаем прогресс
-                else if (data.status === 'generating') {
-                    console.log('Обнаружена активная генерация. Отображаем прогресс...');
-                    
-                    // Устанавливаем флаг, что генерация идет
-                    generationInProgress = true;
-                    
-                    // Отображаем информацию о прогрессе
-                    displayGenerationPhase('generating_3d');
-                    
-                    // Запускаем обновление каждую секунду
-                    if (!modelPollingInterval) {
-                        modelPollingInterval = setInterval(checkGenerationProgress, 1000);
-                    }
-                }
-            }
-        })
-        .catch(error => {
-            console.error('Ошибка при проверке статуса генерации:', error);
-        });
-    
-    // Если есть сохраненная информация о предыдущей модели, восстанавливаем ее
-    if (lastPrompt && lastModelUrl && generationStartTime) {
-        console.log('Обнаружена предыдущая генерация модели:', lastPrompt);
-        
-        // Восстанавливаем глобальные переменные
-        lastGeneratedModelUrl = lastModelUrl;
-        
-        // Если lastDownloadUrl не задан, создаем его на основе lastModelUrl
-        if (!lastDownloadUrl) {
-            let downloadUrl = lastModelUrl;
-            downloadUrl = downloadUrl.includes('?') ? 
-                `${downloadUrl}&download=true` : 
-                `${downloadUrl}?download=true`;
-            window.lastDownloadUrl = downloadUrl;
-        } else {
-            window.lastDownloadUrl = lastDownloadUrl;
-        }
-        
-        // Отображаем текущую фазу генерации если она есть, иначе считаем что генерация завершена
-        displayGenerationPhase(generationPhase || 'completed');
-        
-        const modelUrl = lastModelUrl;
-        
-        // Загружаем модель
-        loadModelWithRetry(modelUrl + '?t=' + new Date().getTime());
-        
-        // Настраиваем кнопки скачивания
-        const downloadBtn = document.getElementById('download-button');
-        if (downloadBtn) downloadBtn.style.display = 'flex';
-    }
+    const model = localModelUrl(localStorage.getItem('lastModelUrl'));
+    if (model) loadModelWithRetry(model.pathname);
 }
 
 // Функция для обновления прогресс-бара
@@ -665,7 +447,7 @@ function displayGenerationPhase(phase) {
 
 // Функция для генерации модели
 async function generateModel(prompt) {
-    console.log('Начало генерации модели с промптом:', prompt);
+
     
     // Объявляем переменную subscription в начале функции
     let subscription = 1; // Значение по умолчанию
@@ -692,9 +474,9 @@ async function generateModel(prompt) {
 
     // Переводим промпт на английский
     try {
-        console.log('Отправка промпта на перевод:', prompt);
+
         const translatedPrompt = await translateToEnglish(prompt);
-        console.log('Переведенный промпт:', translatedPrompt);
+
         prompt = translatedPrompt; // Используем переведенный промпт
     } catch (error) {
         console.error('Ошибка при переводе промпта:', error);
@@ -716,47 +498,30 @@ async function generateModel(prompt) {
     const progressContainer = document.getElementById('progress-container');
     const progressText = document.getElementById('progress-text');
     progressContainer.style.display = 'block';
-    progressText.textContent = 'Генерация...';
+    progressText.textContent = 'Отправка запроса...';
     
     // Отключаем кнопку генерации на время запроса
     const generateButton = document.getElementById('generate-button');
     generateButton.disabled = true;
     generateButton.style.opacity = '0.5';
     
-    // URL прокси-сервера на VDS
-    const proxyUrl = "/generate_model";
-    
-    console.log('Отправка запроса через прокси-сервер:', proxyUrl);
-    // Отправляем запрос на генерацию через прокси
-    fetch(proxyUrl, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'Accept': 'application/json'
-        },
+    return structoPost('/generate_model', {
         body: JSON.stringify({ prompt: prompt, subscription: subscription })
     })
-    .then(response => {
-        console.log('Получен ответ:', response.status);
-        // Включаем кнопку генерации
-        generateButton.disabled = false;
-        generateButton.style.opacity = '1';
-        
-        return response.json().then(data => {
-            console.log('Данные ответа:', data);
-            if (!response.ok) {
-                throw new Error(data.error || 'Неизвестная ошибка');
-            }
-            return data;
-        });
+    .then(async response => {
+        const data = await response.json();
+        if (!response.ok) {
+            throw new Error(data.message || data.error || 'Не удалось отправить запрос на генерацию.');
+        }
+        return data;
     })
     .then(data => {
         console.log('Успешная генерация:', data);
         
-        // Обработка случая, когда сервер присылает filename вместо model_url или obj_url
+        // Имя файла соответствует закрытому маршруту модели.
         if (!data.model_url && !data.obj_url && data.filename) {
             // Создаем model_url из filename
-            data.model_url = `/static/models/${data.filename}`;
+            data.model_url = `/models/${encodeURIComponent(data.filename)}`;
             console.log('Создан model_url из filename:', data.model_url);
         }
         
@@ -777,7 +542,7 @@ async function generateModel(prompt) {
         }
         
         // Сохраняем промпт для возможного восстановления
-        localStorage.setItem('lastPrompt', prompt);
+        lastGeneratedPrompt = prompt;
         
         // Сохраняем время начала генерации
         localStorage.setItem('generationStartTime', new Date().getTime());
@@ -802,25 +567,22 @@ async function generateModel(prompt) {
         }, 1000);
     })
     .catch(error => {
-        console.error('Ошибка при генерации модели:', error);
-        showError('Ошибка генерации модели: ' + error.message);
-        
-        // Включаем кнопку генерации
+        stopProgressSimulation(false);
+        progressContainer.style.display = 'none';
+        progressText.textContent = '';
+        showError(error.message);
+    })
+    .finally(() => {
         generateButton.disabled = false;
         generateButton.style.opacity = '1';
-        
-        // Не скрываем прогресс-контейнер при ошибке
-        // Пусть индикатор продолжает крутиться
-        const progressContainer = document.getElementById('progress-container');
-        if (progressContainer) {
-            progressContainer.style.display = 'block';
-            progressText.textContent = 'Генерация...';
-        }
     });
 }
 
 // Функция для мониторинга прогресса генерации модели
 function startModelMonitoring(modelUrl) {
+    const url = localModelUrl(modelUrl);
+    if (!url) return;
+    modelUrl = url.pathname + url.search;
     // Сохраняем URL модели в localStorage для возможности восстановления при обновлении страницы
     localStorage.setItem('lastModelUrl', modelUrl);
     
@@ -941,18 +703,25 @@ function checkGenerationProgress() {
 }
 
 // Функция для надежной загрузки модели с повторными попытками
-function loadModelWithRetry(modelUrl, maxRetries = 3) {
+function localModelUrl(value) {
     try {
-        const url = new URL(modelUrl, window.location.origin);
-        if (url.origin !== window.location.origin) {
-            showError('Модель недоступна на этом сервере');
-            return;
+        const url = new URL(value, window.location.origin);
+        if (url.origin === window.location.origin && /^\/models\/[a-z0-9][a-z0-9_-]*\.obj$/i.test(url.pathname)) {
+            return url;
         }
-        modelUrl = url.pathname + url.search;
     } catch {
+        return null;
+    }
+    return null;
+}
+
+function loadModelWithRetry(modelUrl, maxRetries = 3) {
+    const url = localModelUrl(modelUrl);
+    if (!url) {
         showError('Некорректный адрес модели');
         return;
     }
+    modelUrl = url.pathname + url.search;
 
     let retries = 0;
     
@@ -969,42 +738,8 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
         errorElement.style.display = 'none';
     }
     
-    // Преобразуем URL, если это необходимо
-    // Для моделей с VDS уже используется относительный путь, который не требует модификации
-    if (typeof modelUrl === 'string' && modelUrl.startsWith('/output/')) {
-        // Старый формат URL - заменяем на URL прокси-сервера
-        // Запрашиваем скачивание файла на VDS
-        const filename = modelUrl.replace('/output/', '');
-        const downloadUrl = `/proxy/download/${filename}`;
-        
-        console.log('Запрос на скачивание модели на VDS:', downloadUrl);
-        
-        // Отправляем запрос на скачивание файла на VDS
-        fetch(downloadUrl)
-            .then(response => response.json())
-            .then(data => {
-                if (data.status === 'success') {
-                    console.log('Модель успешно скачана на VDS:', data.vds_model_url);
-                    // Загружаем модель с VDS
-                    modelUrl = data.vds_model_url;
-                    attemptLoad();
-                } else {
-                    console.error('Ошибка при скачивании модели на VDS:', data.message);
-                    showError('Ошибка при скачивании модели: ' + data.message);
-                }
-            })
-            .catch(error => {
-                console.error('Ошибка при запросе скачивания:', error);
-                showError('Ошибка при запросе скачивания модели');
-            });
-    } else if (typeof modelUrl === 'string' && modelUrl.startsWith('/static/models/')) {
-        console.log('Использование модели с VDS:', modelUrl);
-        attemptLoad();
-    } else {
-        console.log('Использование оригинального URL модели:', modelUrl);
-        attemptLoad();
-    }
-    
+    attemptLoad();
+
     function attemptLoad() {
         console.log(`Попытка загрузки модели ${retries + 1}/${maxRetries + 1}`);
         console.log('URL модели для загрузки:', modelUrl);
@@ -1254,64 +989,26 @@ function removeLoadedModel() {
 
 // Скачивание 3D модели
 function downloadModel() {
-    console.log('Функция downloadModel вызвана');
-    
-    // Получаем имя файла модели из localStorage
-    const modelUrl = localStorage.getItem('lastModelUrl');
-    console.log('modelUrl из localStorage:', modelUrl);
-    
-    if (!modelUrl) {
-        console.error('URL модели не найден');
-        showError('Ошибка: URL модели не найден');
+    const model = localModelUrl(localStorage.getItem('lastModelUrl'));
+    if (!model) {
+        showError('Ошибка: модель недоступна');
         return;
     }
-    
-    // Извлекаем имя файла из URL
-    const filename = modelUrl.split('/').pop().split('?')[0];
-    
-    // Загружаем список доступных форматов
+    const filename = model.pathname.split('/').pop();
+    function downloadOriginal() {
+        window.location.href = `/download_model/${filename}`;
+    }
+
     fetch('/api/formats')
         .then(response => response.json())
         .then(data => {
             if (data.formats && data.formats.length > 0) {
-                // Показываем модальное окно с выбором формата
                 showFormatSelectModal(filename, data.formats);
             } else {
-                // Если не удалось получить форматы, используем стандартное скачивание
-                const downloadUrl = localStorage.getItem('lastDownloadUrl');
-                if (downloadUrl) {
-                    console.log('Скачивание модели по URL:', downloadUrl);
-                    window.open(downloadUrl, '_blank');
-                } else {
-                    // Создаем URL для скачивания на основе модели
-                    let newDownloadUrl = modelUrl;
-                    
-                    // Добавляем параметр download=true для указания серверу, что это скачивание
-                    newDownloadUrl = newDownloadUrl.includes('?') ? 
-                        `${newDownloadUrl}&download=true` : 
-                        `${newDownloadUrl}?download=true`;
-                    
-                    console.log('Скачивание модели по созданному URL:', newDownloadUrl);
-                    window.open(newDownloadUrl, '_blank');
-                }
+                downloadOriginal();
             }
         })
-                .catch(error => {
-            console.error('Ошибка при получении списка форматов:', error);
-            console.error('Полная информация об ошибке:', JSON.stringify(error, Object.getOwnPropertyNames(error)));
-            
-            // В случае ошибки используем стандартное скачивание
-            const downloadUrl = localStorage.getItem('lastDownloadUrl');
-            console.log('downloadUrl из localStorage:', downloadUrl);
-            
-            if (downloadUrl) {
-                console.log('Скачивание модели по URL:', downloadUrl);
-                window.open(downloadUrl, '_blank');
-            } else {
-                console.error('URL для скачивания не найден в localStorage');
-                showError('Ошибка при получении списка форматов');
-            }
-        });
+        .catch(downloadOriginal);
 }
 
 // Показать модальное окно выбора формата
@@ -1407,14 +1104,10 @@ function convertAndDownload(filename, format) {
     closeFormatSelectModal();
     
     // Отправляем запрос на конвертацию
-    fetch(`/api/convert/${filename}`, {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
+    structoPost(`/api/convert/${filename}`, {
         body: JSON.stringify({
             format: format,
-            prompt: localStorage.getItem('lastPrompt') || 'Без описания'
+            prompt: lastGeneratedPrompt || 'Без описания'
         })
     })
     .then(response => response.json())
@@ -1453,13 +1146,6 @@ function showError(message) {
     const errorMessage = document.getElementById('error-message');
     errorMessage.textContent = message;
     errorMessage.style.display = 'block';
-    
-    // НЕ скрываем прогресс-контейнер при ошибке
-    // Пусть индикатор продолжает крутиться
-    const progressContainer = document.getElementById('progress-container');
-    if (progressContainer) {
-        progressContainer.style.display = 'block';
-    }
 }
 
 // Переключение на форму регистрации
@@ -1552,7 +1238,7 @@ function updateUserUI(username) {
 
         // Кнопка выхода
         document.getElementById('logout-button').onclick = () => {
-            fetch('/logout')
+            structoPost('/logout')
                 .then(() => {
                     //alert('Вы вышли из системы');
                     window.location.reload();
@@ -1583,336 +1269,36 @@ function submitLogin() {
     const username = document.getElementById('login-username').value;
     const password = document.getElementById('login-password').value;
     const rememberMe = document.getElementById('remember-me').checked;
+    const message = document.getElementById('error-message-modal-log');
+    const russian = globallang === 'ru';
+    const unavailable = russian ? 'Не удалось войти. Обновите страницу.' : 'Sign-in failed. Reload the page.';
 
-    fetch('/auth', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            action: 'login',
-            username: username,
-            password: password,
-            remember_me: rememberMe,
-        }),
-    })
-        .then(response => {
-            if (!response.ok) {
-                throw new Error(`HTTP error! status: ${response.status}`);
-            }
-            const contentType = response.headers.get('content-type');
-            if (!contentType || !contentType.includes('application/json')) {
-                throw new TypeError("Ожидался JSON!");
-            }
-            return response.json();
-        })
-        .then(data => {
-            if (data.success) {
-                window.location.reload();
-                updateUserUI(username);
-                closeModal();
+    function showLoginError(text) {
+        message.style.display = 'block';
+        message.textContent = text;
+    }
 
-                if (rememberMe) {
-                    sessionStorage.setItem('remembered', 'true');
-                } else {
-                    sessionStorage.setItem('loggedIn', 'true');
-                }
-            } else {
-                const msg = document.getElementById("error-message-modal-log");
-                msg.style.display = "block";
-                if (globallang == "ru") {
-                    msg.textContent = "Неверный логин или пароль"; 
-                } else {
-                    msg.textContent = "Incorrect login or password";
-                }
-                //alert(data.message || 'Неверный логин или пароль');
-            }
-        })
-        .catch(error => {
-            // console.error('Ошибка авторизации:', error);
-            // alert('Произошла ошибка при авторизации. Пожалуйста, попробуйте позже.');
-            const msg = document.getElementById("error-message-modal-log");
-            msg.style.display = "block";
-            if (globallang == "ru") {
-                msg.textContent = "Неверный логин или пароль"; 
-            } else {
-                msg.textContent = "Incorrect login or password";
-            }
-        });
+    structoPost('/auth', {
+        body: JSON.stringify({ action: 'login', username, password, remember_me: rememberMe }),
+    }).then(response => {
+        if (response.ok) {
+            window.location.reload();
+        } else if (response.status === 429) {
+            showLoginError(russian ? 'Слишком много попыток. Попробуйте позже.' : 'Too many attempts. Try again later.');
+        } else if (response.status === 401) {
+            showLoginError(russian ? 'Неверный логин или пароль' : 'Incorrect login or password');
+        } else {
+            showLoginError(unavailable);
+        }
+    }).catch(() => showLoginError(unavailable));
 }
 
-// После регистрации автоматически логиним пользователя
 function submitRegister() {
-    const username = document.getElementById('register-username').value;
-    const password = document.getElementById('register-password').value;
-    const passwordConfirm = document.getElementById('register-password-confirm').value;
-    const email = document.getElementById('register-email').value;
-
-    if (password !== passwordConfirm) {
-        //alert('Пароли не совпадают');
-        const msg = document.getElementById("error-message-modal-reg");
-        msg.style.display = "block";
-        if (globallang == "ru") {
-            msg.textContent = "Пароли не совпадают"; 
-        } else {
-            msg.textContent = "Passwords don't match";
-        }
-        return;
-    }
-
-    console.log('Отправка запроса на регистрацию:', {
-        action: 'register',
-        username: username,
-        email: email
-    });
-
-    fetch('/auth', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            action: 'register',
-            username: username,
-            password: password,
-            email: email,
-        }),
-    })
-        .then(response => {
-            console.log('Получен ответ от сервера:', {
-                status: response.status,
-                statusText: response.statusText,
-                headers: Object.fromEntries(response.headers.entries())
-            });
-            return response.text().then(text => {
-                console.log('Тело ответа:', text);
-                // Пытаемся распарсить как JSON только если это действительно JSON
-                if (text.trim().startsWith('{')) {
-                    return JSON.parse(text);
-                }
-                throw new Error('Сервер вернул HTML вместо JSON');
-            });
-        })
-        .then(data => {
-            console.log('Успешно распарсили JSON:', data);
-            if (data.success) {
-                // Показываем окно подтверждения кода вместо автоматического входа
-                showConfirmationModal(username, email, password);
-                
-                // Закрываем модальное окно с регистрацией
-                closeModal();
-            } else {
-                //alert(data.message || 'Ошибка регистрации');
-                const msg = document.getElementById("error-message-modal-reg");
-                msg.style.display = "block";
-                if (globallang == "ru") {
-                    msg.textContent = "Ошибка при регистрации. Проверьте данные"; 
-                } else {
-                    msg.textContent = "Error during registration. Check your data";
-                }
-            }
-        })
-        .catch(error => console.error('Ошибка при регистрации:', error));
-}
-
-// Функция для отображения окна подтверждения кода
-function showConfirmationModal(username, email, password) {
-    // Если окна еще нет в DOM, добавляем его
-    if (!document.getElementById('confirmation-modal')) {
-        const confirmationModal = document.createElement('div');
-        confirmationModal.className = 'confirmation-modal';
-        confirmationModal.id = 'confirmation-modal';
-        
-        confirmationModal.innerHTML = `
-            <div class="confirmation-content">
-                <h2 class="confirmation-title">Подтверждение почты</h2>
-                <p class="confirmation-message">На вашу почту ${email} отправлен код подтверждения. 
-                Пожалуйста, введите его ниже для завершения регистрации.</p>
-                
-                <div class="code-input-container">
-                    <input type="text" maxlength="1" class="code-input" data-index="0">
-                    <input type="text" maxlength="1" class="code-input" data-index="1">
-                    <input type="text" maxlength="1" class="code-input" data-index="2">
-                    <input type="text" maxlength="1" class="code-input" data-index="3">
-                    <input type="text" maxlength="1" class="code-input" data-index="4">
-                    <input type="text" maxlength="1" class="code-input" data-index="5">
-                </div>
-                
-                <button class="confirm-button">Подтвердить</button>
-                
-                <div class="resend-code">Отправить код повторно</div>
-            </div>
-        `;
-        
-        document.body.appendChild(confirmationModal);
-        
-        // Добавляем обработчики событий после создания элементов
-        document.querySelector('.confirm-button').addEventListener('click', () => {
-            submitConfirmationCode(username, password);
-        });
-        
-        document.querySelector('.resend-code').addEventListener('click', () => {
-            resendConfirmationCode(email);
-        });
-        
-        // Добавляем обработчики для полей ввода кода
-        setupCodeInputHandlers(); // <-- Добавляем эту строку!
-    } else {
-        // Обновляем информацию в уже существующем окне
-        document.querySelector('.confirmation-message').textContent = 
-            `На вашу почту ${email} отправлен код подтверждения. Пожалуйста, введите его ниже для завершения регистрации.`;
-            
-        // Обновляем обработчик кнопки
-        document.querySelector('.confirm-button').onclick = () => submitConfirmationCode(username, password);
-        
-        // Обновляем обработчик для повторной отправки кода
-        document.querySelector('.resend-code').onclick = () => resendConfirmationCode(email);
-        
-        // Также обновляем обработчики для полей ввода
-        setupCodeInputHandlers(); // <-- И здесь тоже!
-    }
-    
-    // Показываем окно
-    document.getElementById('confirmation-modal').style.display = 'flex';
-}
-
-// Настройка обработчиков для полей ввода кода
-function setupCodeInputHandlers() {
-    const codeInputs = document.querySelectorAll('.code-input');
-    
-    codeInputs.forEach((input, index) => {
-        // При вводе цифры автоматически переходим к следующему полю
-        input.addEventListener('input', function(e) {
-            if (this.value.length === 1) {
-                const nextInput = document.querySelector(`.code-input[data-index="${index + 1}"]`);
-                if (nextInput) {
-                    nextInput.focus();
-                }
-            }
-        });
-        
-        // Обработка клавиши Backspace
-        input.addEventListener('keydown', function(e) {
-            if (e.key === 'Backspace' && this.value.length === 0) {
-                const prevInput = document.querySelector(`.code-input[data-index="${index - 1}"]`);
-                if (prevInput) {
-                    prevInput.focus();
-                }
-            }
-        });
-    });
-}
-
-// Отправка кода подтверждения на сервер
-function submitConfirmationCode(username, password) {
-    // Собираем код из всех полей ввода
-    const codeInputs = document.querySelectorAll('.code-input');
-    let confirmationCode = '';
-    
-    codeInputs.forEach(input => {
-        confirmationCode += input.value;
-    });
-    
-    // Проверяем, что введены все 6 цифр
-    if (confirmationCode.length !== 6) {
-        alert('Пожалуйста, введите полный 6-значный код');
-    
-        return;
-    }
-    
-    // Отправляем запрос на подтверждение кода
-    fetch('/verify_code', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            username: username,
-            code: confirmationCode
-        }),
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.success) {
-            // После успешного подтверждения скрываем окно и делаем вход
-            document.getElementById('confirmation-modal').style.display = 'none';
-            
-            // Автоматически выполняем вход пользователя
-            fetch('/auth', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    action: 'login',
-                    username: username,
-                    password: password,
-                    remember_me: false,
-                }),
-            })
-            .then(response => response.json())
-            .then(loginData => {
-                if (loginData.success) {
-                    updateUserUI(username);
-                    sessionStorage.setItem('loggedIn', 'true');
-                } else {
-                    console.error('Ошибка при автоматическом входе:', loginData.message);
-                    alert('Подтверждение успешно, но автоматический вход не удался. Пожалуйста, войдите вручную.');
-                    openModal();
-                    switchToLogin();
-                }
-            })
-            .catch(error => {
-                console.error('Ошибка автоматического входа:', error);
-                alert('Подтверждение успешно, но автоматический вход не удался. Пожалуйста, войдите вручную.');
-                openModal();
-                switchToLogin();
-            });
-        } else {
-            // Сообщаем об ошибке
-            alert(data.message || 'Неверный код подтверждения');
-        }
-    })
-    .catch(error => {
-        console.error('Ошибка при проверке кода:', error);
-        alert('Произошла ошибка при проверке кода. Пожалуйста, попробуйте еще раз.');
-    });
-}
-
-// Функция для повторной отправки кода подтверждения
-function resendConfirmationCode(email) {
-    // Отправляем запрос на повторную отправку кода
-    console.log('Отправка запроса на повторную отправку кода:', email);
-    fetch('/auth', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            action: 'resend_code',
-            email: email
-        }),
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.success) {
-            alert('Новый код подтверждения отправлен на вашу почту');
-            
-            // Очищаем поля ввода кода
-            document.querySelectorAll('.code-input').forEach(input => {
-                input.value = '';
-            });
-            
-            // Фокусируемся на первом поле
-            document.querySelector('.code-input[data-index="0"]').focus();
-        } else {
-            alert(data.message || 'Не удалось отправить новый код');
-        }
-    })
-    .catch(error => {
-        console.error('Ошибка при запросе нового кода:', error);
-        alert('Произошла ошибка при запросе нового кода. Пожалуйста, попробуйте позже.');
-    });
+    const message = document.getElementById('error-message-modal-reg');
+    message.style.display = 'block';
+    message.textContent = globallang === 'ru'
+        ? 'Регистрация по email отключена в локальной версии.'
+        : 'Email registration is disabled in this local prototype.';
 }
 
 // Открытие модального окна
@@ -1972,7 +1358,7 @@ const translations = {
 };
 
 // Функция для установки языка
-function setLanguage(lang) {
+function setLanguage(lang, persist = true) {
     console.log('[DEBUG] Смена языка на:', lang);
     const t = translations[lang] || translations.ru;
     globallang = lang;
@@ -2018,12 +1404,10 @@ function setLanguage(lang) {
     }
 
     // Отправляем выбор языка на сервер
-    fetch('/set_language', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+    const preference = persist ? structoPost('/set_language', {
         body: JSON.stringify({ lang }),
-    })
-    .then(() => {
+    }) : Promise.resolve();
+    preference.then(() => {
         // После смены языка проверяем статус авторизации
         return fetch('/auth_status');
     })
@@ -2045,7 +1429,7 @@ function setLanguage(lang) {
 
 // Функция для очистки данных о генерации
 function clearGenerationData() {
-    localStorage.removeItem('lastPrompt');
+    lastGeneratedPrompt = '';
     localStorage.removeItem('lastModelUrl');
     localStorage.removeItem('lastDownloadUrl');
     localStorage.removeItem('generationStartTime');
@@ -2099,74 +1483,11 @@ function closeRecoveryModal() {
 
 // Функция для отправки запроса на восстановление пароля
 function submitPasswordRecovery() {
-    const username = document.getElementById('recovery-username').value.trim();
-    
-    if (!username) {
-        //alert('Пожалуйста, введите никнейм');
-        const msg = document.getElementById("error-message-modal-recovery");
-        msg.style.display = "block";
-        if (globallang == "ru") {
-            msg.textContent = "Введите логин"; 
-        } else {
-            msg.textContent = "Enter login";
-        }
-        return;
-    }
-    console.log('Отправка запроса на восстановление пароля:', username);
-    // Отправляем запрос на сервер
-    fetch('/reset_password', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ username: username })
-    })
-    .then(response => {
-        if (!response.ok) {
-            return response.json().then(data => {
-                throw new Error(data.error || `Ошибка сервера: ${response.status}`);
-            });
-        }
-        return response.json();
-    })
-    .then(data => {
-        if (data.success) {
-            //alert('Новый пароль отправлен на вашу почту');
-            const msg = document.getElementById('correct-message-modal-recovery');
-            msg.style.display = 'block';
-            if (globallang == "ru") {
-                msg.textContent = "Новый пароль отправлен на вашу почту " + data.email;
-            } else {
-                msg.textContent = "New password was sent to your email " + data.email;
-            }
-            document.getElementById('error-message-modal-recovery').style.display = 'none';
-            setTimeout(() => {
-                closeRecoveryModal();
-                openModal();
-            }, 10000);
-            // Открываем окно входа
-        } else {
-            //alert(data.message || 'Ошибка при восстановлении пароля');
-            const msg = document.getElementById("error-message-modal-recovery");
-            msg.style.display = "block";
-            if (globallang == "ru") {
-                msg.textContent = "Некорректный логин"; 
-            } else {
-                msg.textContent = "Incorrect login";
-            }
-        }
-    })
-    .catch(error => {
-        console.error('Ошибка при восстановлении пароля:', error);
-        //alert('Произошла ошибка при восстановлении пароля. Пожалуйста, попробуйте позже.');
-        const msg = document.getElementById("error-message-modal-recovery");
-        msg.style.display = "block";
-        if (globallang == "ru") {
-            msg.textContent = "Некорректный логин"; 
-        } else {
-            msg.textContent = "Incorrect login";
-        }
-    });
+    const message = document.getElementById('error-message-modal-recovery');
+    message.style.display = 'block';
+    message.textContent = globallang === 'ru'
+        ? 'Восстановление по email отключено в локальной версии.'
+        : 'Email recovery is disabled in this local prototype.';
 }
 
 // Обновляем обработчик для ссылки "Забыли пароль?"
@@ -2200,8 +1521,7 @@ function checkAuthStatus() {
                     setAccountLinkAuthStatus(true);
                 } else {
                     accountLink.textContent = 'Аккаунт';
-                    accountLink.setAttribute('href', 'javascript:void(0)');
-                    accountLink.setAttribute('onclick', 'openModal()');
+                    accountLink.onclick = openModal;
                     setAccountLinkAuthStatus(false);
                 }
             }
@@ -2234,11 +1554,7 @@ function handleSubscriptionsClick() {
 // Функция для перевода текста с русского на английский
 async function translateToEnglish(text) {
     try {
-        const response = await fetch('/translate', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
+        const response = await structoPost('/translate', {
             body: JSON.stringify({ text: text })
         });
         
@@ -2270,7 +1586,7 @@ async function getCurrentLanguage(need_update = "True") {
     
     if (need_update == "True") {
         setTimeout(() => {
-            setLanguage(lang); 
+            setLanguage(lang, false);
         }, 500);
     }
 }

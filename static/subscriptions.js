@@ -58,7 +58,7 @@ let subsLang = 'ru';
 
 getCurrentLanguage();
 
-function setSubsLanguage(lang) {
+function setSubsLanguage(lang, persist = true) {
     subsLang = lang;
     const t = subsTranslations[lang] || subsTranslations.ru;
     document.querySelector('.subs-title').textContent = t.title;
@@ -83,11 +83,11 @@ function setSubsLanguage(lang) {
     // Кнопка назад
     document.querySelector('.back-btn').textContent = t.back;
 
-    saveCurrentLanguage(lang);
+    if (persist) saveCurrentLanguage(lang);
 }
 
 document.addEventListener('DOMContentLoaded', function() {
-    setSubsLanguage(subsLang);
+    setSubsLanguage(subsLang, false);
 
     fetch('/api/subscription')
         .then(r => r.json())
@@ -143,14 +143,12 @@ async function getCurrentLanguage() {
     });
 
     const data = await response.json();
-    setSubsLanguage(data.lang);
+    setSubsLanguage(data.lang, false);
     console.log("Текущий язык: " + data.lang);
 }
 
 async function saveCurrentLanguage(lang) {
-    const response = await fetch('/set_language', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+    const response = await structoPost('/set_language', {
         body: JSON.stringify({ lang: lang })
     });
     console.log("Изменены языковые настройки на "+lang);

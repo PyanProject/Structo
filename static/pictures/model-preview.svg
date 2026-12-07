@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="520" viewBox="0 0 720 520">
+  <defs>
+    <radialGradient id="background" cx="50%" cy="42%" r="74%">
+      <stop stop-color="#29214b"/>
+      <stop offset="1" stop-color="#0e1020"/>
+    </radialGradient>
+    <linearGradient id="top" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#d8c2ff"/>
+      <stop offset="1" stop-color="#7c62fa"/>
+    </linearGradient>
+    <linearGradient id="left" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#8561ff"/>
+      <stop offset="1" stop-color="#5137b4"/>
+    </linearGradient>
+    <linearGradient id="right" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#563fbd"/>
+      <stop offset="1" stop-color="#251b69"/>
+    </linearGradient>
+    <pattern id="grid" width="48" height="32" patternUnits="userSpaceOnUse">
+      <path d="M0 16 24 0 48 16 24 32Z" fill="none" stroke="#8478c5" stroke-opacity=".22"/>
+    </pattern>
+    <radialGradient id="floor">
+      <stop stop-color="white"/>
+      <stop offset="1" stop-color="black"/>
+    </radialGradient>
+    <mask id="fade">
+      <ellipse cx="360" cy="389" rx="340" ry="127" fill="url(#floor)"/>
+    </mask>
+    <filter id="blur" x="-50%" y="-150%" width="200%" height="400%">
+      <feGaussianBlur stdDeviation="17"/>
+    </filter>
+  </defs>
+  <rect width="720" height="520" fill="url(#background)"/>
+  <rect y="262" width="720" height="258" fill="url(#grid)" mask="url(#fade)"/>
+  <ellipse cx="360" cy="397" rx="126" ry="19" fill="#060510" opacity=".8" filter="url(#blur)"/>
+  <g stroke="#c1abff" stroke-width="1.5" stroke-linejoin="round">
+    <path d="m360 88 149 81-149 81-149-81Z" fill="url(#top)"/>
+    <path d="m211 169 149 81v152l-149-81Z" fill="url(#left)"/>
+    <path d="m509 169-149 81v152l149-81Z" fill="url(#right)"/>
+    <path d="M260 196 409 115M310 224 459 143M260 143l149 81m-99-109 149 81M260 196v152m50-124v151m99-151v151m50-179v152M211 220l149 81 149-81m-298 51 149 81 149-81" fill="none" stroke-opacity=".33"/>
+  </g>
+</svg>

@@ -10,9 +10,6 @@
     
     <link rel="alternate icon" type="image/png" href="favicon.png">
     
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <style>
         :root {
             --primary-color: #6c43ff;
@@ -35,7 +32,7 @@
 
         body {
             margin: 0;
-            font-family: 'Inter', sans-serif;
+            font-family:  sans-serif;
             color: var(--text-color);
             background-color: var(--dark-bg);
             overflow-x: hidden;
@@ -1407,6 +1404,7 @@
             transform: translateX(0);
         }
     </style>
+    <script src="{{ url_for('static', filename='js/structo.js') }}"></script>
 </head>
 <body>
     <!-- Добавляем оверлей для анимации смены языка -->
@@ -1421,10 +1419,10 @@
         <div class="nav-buttons">
             <button class="nav-button" id="about-nav">О нас</button>
             <button class="nav-button" id="features-nav">Возможности</button>
-            <button class="primary-button" onclick="goToGeneration()" id="generate-button">Начать генерацию</button>
+            <button class="primary-button" data-action="generate" id="generate-button">Начать генерацию</button>
             <div class="language-buttons">
-                <button onclick="setLanguage('ru')">RU</button>
-                <button onclick="setLanguage('en')">EN</button>
+                <button data-action="language-ru">RU</button>
+                <button data-action="language-en">EN</button>
             </div>
         </div>
     </header>
@@ -1441,7 +1439,7 @@
                 <h1 class="hero-title" id="main-title">Structo</h1>
                 <p class="hero-description" id="main-description">Создавайте потрясающие 3D-модели с помощью искусственного интеллекта</p>
                 <div class="hero-buttons">
-                    <button class="primary-button" onclick="goToGeneration()" id="hero-generate-button">Начать генерацию</button>
+                    <button class="primary-button" data-action="generate" id="hero-generate-button">Начать генерацию</button>
                     <button class="secondary-button" id="learn-more">Узнать больше</button>
                 </div>
             </div>
@@ -1499,7 +1497,7 @@
                     </div>
                     <div class="about-image">
                         <div class="model-preview">
-                            <img src="https://images.unsplash.com/photo-1621619856624-42fd193a0661?q=80&w=2058&auto=format&fit=crop&ixlib=rb-4.0.3&ixid=M3wxMjA3fDB8MHxwaG90by1wYWdlfHx8fGVufDB8fHx8fA%3D%3D" alt="3D модель куба" class="preview-img" id="model-preview-img">
+                            <img src="{{ url_for('static', filename='pictures/model-preview.svg') }}" width="720" height="520" alt="3D модель куба" class="preview-img" id="model-preview-img">
                             <div class="model-overlay">
                                 <div class="model-stats">
                                     <div class="stat">
@@ -1509,10 +1507,6 @@
                                     <div class="stat">
                                         <span class="stat-value">AI</span>
                                         <span class="stat-label">Генерация</span>
-                                    </div>
-                                    <div class="stat">
-                                        <span class="stat-value">10с</span>
-                                        <span class="stat-label">Время</span>
                                     </div>
                                 </div>
                             </div>
@@ -1634,7 +1628,7 @@
                     </div>
                     <div class="demo-video">
                         <div class="video-container">
-                            <img src="https://images.unsplash.com/photo-1697898783543-18651b0db28f?q=80&w=1932&auto=format&fit=crop&ixlib=rb-4.0.3&ixid=M3wxMjA3fDB8MHxwaG90by1wYWdlfHx8fGVufDB8fHx8fA%3D%3D" alt="Демонстрация работы Structo" class="demo-img" id="demo-preview-img">
+                            <img src="{{ url_for('static', filename='pictures/demo-preview.svg') }}" width="720" height="520" alt="Демонстрация работы Structo" class="demo-img" id="demo-preview-img">
                         </div>
                     </div>
                 </div>
@@ -1690,14 +1684,6 @@
                             <li><a href="https://github.com/PyanProject/structo" target="_blank">GitHub</a></li>
                         </ul>
                     </div>
-                    <div class="footer-links-column">
-                        <h3>Свяжитесь с нами</h3>
-                        <ul>
-                            <li><a href="mailto:pyanproject@gmail.com">pyanproject@gmail.com</a></li>
-                            <li><a href="#">Telegram</a></li>
-                            <li><a href="#">Discord</a></li>
-                        </ul>
-                    </div>
                 </div>
             </div>
             <div class="footer-bottom">
@@ -1745,7 +1731,7 @@
     </div>
 
     <!-- JavaScript -->
-    <script>
+    <script nonce="{{ script_nonce }}">
         function goToGeneration() {
             window.location.href = "{{ url_for('main_page') }}";
         }
@@ -1774,7 +1760,6 @@
                 // Форматы и статистика
                 formatLabel: "Формат",
                 generationLabel: "Генерация",
-                timeLabel: "Время",
                 
                 // Секция возможностей
                 featuresDesc: "Откройте для себя новые горизонты в мире 3D-моделирования с помощью нашей платформы",
@@ -1807,7 +1792,6 @@
                 footerSlogan: "Превращаем текст в трехмерные модели",
                 footerCompany: "Компания",
                 footerResources: "Ресурсы",
-                footerContact: "Свяжитесь с нами",
                 footerDocs: "Документация",
                 footerAPI: "API",
                 footerRights: "Все права защищены.",
@@ -1842,7 +1826,6 @@
                 // Formats and statistics
                 formatLabel: "Format",
                 generationLabel: "Generation",
-                timeLabel: "Time",
                 
                 // Features section
                 featuresDesc: "Discover new horizons in the world of 3D modeling with our platform",
@@ -1875,7 +1858,6 @@
                 footerSlogan: "Transforming text into three-dimensional models",
                 footerCompany: "Company",
                 footerResources: "Resources",
-                footerContact: "Contact Us",
                 footerDocs: "Documentation",
                 footerAPI: "API",
                 footerRights: "All rights reserved.",
@@ -1889,7 +1871,7 @@
             }
         };
 
-        function setLanguage(lang) {
+        function setLanguage(lang, persist = true) {
             const overlay = document.getElementById('languageOverlay');
             document.body.classList.add('language-transition');
             
@@ -1934,7 +1916,6 @@
                 const stats = document.querySelectorAll('.stat-label');
                 stats[0].textContent = t.formatLabel;
                 stats[1].textContent = t.generationLabel;
-                stats[2].textContent = t.timeLabel;
                 
                 // Секция возможностей - включая тег секции
                 document.querySelector('#features .section-tag').textContent = t.featuresNav;
@@ -1980,7 +1961,6 @@
                 const footerHeadings = document.querySelectorAll('.footer-links-column h3');
                 footerHeadings[0].textContent = t.footerCompany;
                 footerHeadings[1].textContent = t.footerResources;
-                footerHeadings[2].textContent = t.footerContact;
                 
                 const footerLinks = document.querySelectorAll('.footer-links-column a');
                 footerLinks[0].textContent = t.aboutNav;
@@ -2013,7 +1993,7 @@
                 document.body.classList.remove('language-transition');
             }, 600);
 
-            saveCurrentLanguage(lang);
+            if (persist) saveCurrentLanguage(lang);
         }
 
         // Функция для управления прелоадером и анимацией логотипа
@@ -2240,7 +2220,7 @@
         });
         
         // Обработка клика на кнопку воспроизведения
-        document.querySelector('.play-button').addEventListener('click', function() {
+        document.querySelector('.play-button')?.addEventListener('click', function() {
             // Получаем текущий активный язык
             const currentLang = document.getElementById('html-document').getAttribute('lang') || 'ru';
             alert(translations[currentLang].demoVideoAlert);
@@ -2261,14 +2241,12 @@
             });
 
             const data = await response.json();
-            setLanguage(data.lang);
+            setLanguage(data.lang, false);
             console.log("Текущий язык: " + data.lang);
         }
 
         async function saveCurrentLanguage(lang) {
-            const response = await fetch('/set_language', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+            const response = await structoPost('/set_language', {
                 body: JSON.stringify({ lang: lang })
             });
             console.log("Изменены языковые настройки на "+lang);

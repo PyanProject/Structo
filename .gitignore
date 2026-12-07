@@ -26,3 +26,4 @@ Thumbs.db
 rez/
 /output/
 /shap_e_model_cache/
+/instance/artifacts/

@@ -1,5 +1,4 @@
 // Функции для страницы личного кабинета
-globallang = "";
 // Словарь переводов для личного кабинета
 const accountTranslations = {
     ru: {
@@ -34,9 +33,6 @@ const accountTranslations = {
         modelsTab: "Мои модели",
         settingsTab: "Настройки",
         genLink: "Генератор",
-        supText: "Если у вас возникли вопросы или проблемы, наша команда поддержки всегда готова помочь!",
-        supLink: "Поддержка",
-        supMail: "Связаться с поддержкой",
         ForgotPassword: "Забыли пароль?"
     },
     en: {
@@ -71,15 +67,13 @@ const accountTranslations = {
         modelsTab: "My Models",
         settingsTab: "Settings",
         genLink: "Generator",
-        supText: "If you have any questions or problems, our support team is always ready to help!",
-        supLink: "Support",
-        supMail: "Contact support",
         ForgotPassword: "Forgot password?"
     }
 };
 
 // Функция для установки языка на странице личного кабинета
 function setAccountLanguage(lang) {
+    accountLang = lang;
     const t = accountTranslations[lang] || accountTranslations.ru;
     // Заголовок
     const title = document.querySelector('.account-title');
@@ -133,17 +127,10 @@ function setAccountLanguage(lang) {
 
         const genBtn = document.getElementById('gen-link');
         genBtn.textContent = t.genLink;
-        const supText = document.getElementById('support-text');
-        supText.textContent = t.supText;
-        const supLink = document.getElementById('support-link');
-        supLink.textContent = t.supLink;
-        const supMail = document.getElementById('support-mail');
-        supMail.textContent = t.supMail;
         const frgtPass = document.getElementById('forgot-password-btn');
         frgtPass.textContent = t.ForgotPassword;
         
     }
-    saveCurrentLanguage(lang);
 }
 
 // Для этого определяем глобальную переменную accountLang
@@ -151,8 +138,8 @@ let accountLang = 'ru';
 
 // Функция для смены языка (например, по кнопке)
 function changeAccountLanguage(lang) {
-    accountLang = lang;
     setAccountLanguage(lang);
+    saveCurrentLanguage(lang);
 }
 
 // Вызвать setAccountLanguage при загрузке
@@ -185,21 +172,7 @@ document.addEventListener('DOMContentLoaded', function() {
     // Добавляем обработчики событий для форм
     addFormEventListeners();
 
-    // Подвязываем смену языка к кнопкам RU/EN в личном кабинете
-    const ruBtn = document.querySelector('.lang-btn[onclick*="ru"]');
-    const enBtn = document.querySelector('.lang-btn[onclick*="en"]');
-    if (ruBtn) {
-        ruBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            changeAccountLanguage('ru');
-        });
-    }
-    if (enBtn) {
-        enBtn.addEventListener('click', function(e) {
-            e.preventDefault();
-            changeAccountLanguage('en');
-        });
-    }
+
 });
 
 // Проверка статуса авторизации
@@ -219,66 +192,11 @@ function checkAuthStatus() {
 
 // Функция для отправки запроса на восстановление пароля
 function submitPasswordRecovery() {
-    const username = document.getElementById('recovery-username').value.trim();
-    
-    if (!username) {
-        //alert('Пожалуйста, введите никнейм');
-        const msg = document.getElementById("error-message-modal-recovery");
-        msg.style.display = "block";
-        if (globallang == "ru") {
-            msg.textContent = "Введите логин"; 
-        } else {
-            msg.textContent = "Enter login";
-        }
-        return;
-    }
-    
-    // Отправляем запрос на сервер
-    fetch('/reset_password', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ username: username })
-    })
-    .then(response => response.json())
-    .then(data => {
-        if (data.success) {
-            //alert('Новый пароль отправлен на вашу почту');
-            const msg = document.getElementById('correct-message-modal-recovery');
-            msg.style.display = 'block';
-            if (globallang == "ru") {
-                msg.textContent = "Новый пароль отправлен на вашу почту " + data.email;
-            } else {
-                msg.textContent = "New password was sent to your email " + data.email;
-            }
-            document.getElementById('error-message-modal-recovery').style.display = 'none';
-            setTimeout(() => {
-                closeRecoveryModal();
-            }, 10000);
-
-        } else {
-            //alert(data.message || 'Ошибка при восстановлении пароля');
-            const msg = document.getElementById("error-message-modal-recovery");
-            msg.style.display = "block";
-            if (globallang == "ru") {
-                msg.textContent = "Некорректный логин"; 
-            } else {
-                msg.textContent = "Incorrect login";
-            }
-        }
-    })
-    .catch(error => {
-        console.error('Ошибка при восстановлении пароля:', error);
-        //alert('Произошла ошибка при восстановлении пароля. Пожалуйста, попробуйте позже.');
-        const msg = document.getElementById("error-message-modal-recovery");
-        msg.style.display = "block";
-        if (globallang == "ru") {
-            msg.textContent = "Некорректный логин"; 
-        } else {
-            msg.textContent = "Incorrect login";
-        }
-    });
+    const message = document.getElementById('error-message-modal-recovery');
+    message.style.display = 'block';
+    message.textContent = accountLang === 'ru'
+        ? 'Восстановление по email отключено в локальной версии.'
+        : 'Email recovery is disabled in this local prototype.';
 }
 
 // Обновляем обработчик для ссылки "Забыли пароль?"
@@ -309,7 +227,7 @@ function openRecoveryModal() {
         modal.classList.add('active');
     }, 10);
 
-    if (globallang == "ru") {
+    if (accountLang == "ru") {
         document.getElementById('rec-title').textContent = "Восстановление пароля";
         document.getElementById('rec-msg').textContent = "Введите ваш никнейм для восстановления пароля";
         document.getElementById('recovery-username').placeholder = "Никнейм";
@@ -352,7 +270,7 @@ function loadUserProfile() {
         .then(response => response.json())
         .then(data => {
             if (data.success) {
-                document.getElementById('profile-username').textContent = data.username;
+                document.getElementById('profile-username').textContent = data.display_name || data.username;
                 document.getElementById('profile-email').textContent = data.email;
                 
                 // Если есть отображаемое имя, заполняем его в форму настроек
@@ -396,28 +314,31 @@ function loadUserModels() {
 function renderModelGrid(models) {
     const modelsGrid = document.getElementById('models-grid');
     modelsGrid.style.display = 'grid';
-    modelsGrid.innerHTML = ''; // Очищаем сетку
+    modelsGrid.replaceChildren();
 
     models.forEach(model => {
-        const modelCard = document.createElement('div');
-        modelCard.className = 'model-card';
-
-        const modelHtml = `
-            <div class="model-thumbnail">
-                <!-- Превью модели может быть добавлено через Three.js или как изображение -->
-            </div>
+        const card = document.createElement('div');
+        card.className = 'model-card';
+        card.innerHTML = `
+            <div class="model-thumbnail"></div>
             <div class="model-info">
-                <div class="model-name">${model.prompt || 'Без названия'}</div>
-                <div class="model-date">${formatDate(model.created_at)}</div>
+                <div class="model-name"></div>
+                <div class="model-date"></div>
                 <div class="model-actions">
-                    <button class="model-btn view-btn" onclick="viewModel('${model.filename}')">Просмотр</button>
-                    <button class="model-btn download-model-btn" onclick="downloadModel('${model.filename}')">Скачать</button>
+                    <button class="model-btn view-btn">Просмотр</button>
+                    <button class="model-btn download-model-btn">Скачать</button>
                 </div>
             </div>
         `;
-
-        modelCard.innerHTML = modelHtml;
-        modelsGrid.appendChild(modelCard);
+        card.querySelector('.model-name').textContent = model.prompt || 'Без названия';
+        card.querySelector('.model-date').textContent = model.created_at ? formatDate(model.created_at) : '';
+        const view = card.querySelector('.view-btn');
+        view.hidden = model.converted;
+        view.addEventListener('click', () => viewModel(model.filename));
+        card.querySelector('.download-model-btn').addEventListener('click', () => {
+            downloadModel(model.filename, model.converted);
+        });
+        modelsGrid.appendChild(card);
     });
 }
 
@@ -441,8 +362,9 @@ function viewModel(filename) {
 }
 
 // Скачивание модели
-function downloadModel(filename) {
-    window.location.href = `/download_model/${encodeURIComponent(filename)}`;
+function downloadModel(filename, converted) {
+    const route = converted ? '/download_converted/' : '/download_model/';
+    window.location.href = route + encodeURIComponent(filename);
 }
 
 // Добавление обработчиков событий для форм
@@ -471,11 +393,7 @@ function addFormEventListeners() {
             }
 
             // Отправка запроса на изменение пароля
-            fetch('/change_password', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
+            structoPost('/change_password', {
                 body: JSON.stringify({
                     current_password: currentPassword,
                     new_password: newPassword
@@ -511,11 +429,7 @@ function addFormEventListeners() {
             const messageElement = document.getElementById('settings-message');
             const t = accountTranslations[accountLang] || accountTranslations.ru;
 
-            fetch('/update_profile', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
+            structoPost('/update_profile', {
                 body: JSON.stringify({
                     display_name: displayName
                 })
@@ -543,7 +457,7 @@ function addFormEventListeners() {
     const logoutBtn = document.getElementById('logout-btn');
     if (logoutBtn) {
         logoutBtn.addEventListener('click', function() {
-            fetch('/logout')
+            structoPost('/logout')
                 .then(response => response.json())
                 .then(data => {
                     if (data.success) {
@@ -571,13 +485,10 @@ async function getCurrentLanguage() {
 }
 
 async function saveCurrentLanguage(lang) {
-    const response = await fetch('/set_language', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+    const response = await structoPost('/set_language', {
         body: JSON.stringify({ lang: lang })
     });
     console.log("Изменены языковые настройки на "+lang);
     const data = await response.json();
     console.log("Язык на сервере: ", data.lang);
-    globallang = lang;
 }

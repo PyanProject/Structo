@@ -1,49 +1,89 @@
-from flask import Flask, request, render_template, send_from_directory, redirect, url_for, jsonify, session
+import hashlib
+import hmac
+import logging
 import os
 import re
-from pathlib import Path
+import stat
+from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
+from ipaddress import ip_address
+from pathlib import Path, PureWindowsPath
 from secrets import token_hex
-from datetime import datetime, timedelta
+from threading import Lock
+from time import monotonic
+from urllib.parse import urlsplit
+
+from flask import Flask, abort, g, jsonify, redirect, render_template, request, send_file, session, url_for
 from flask_sqlalchemy import SQLAlchemy
-from werkzeug.security import generate_password_hash, check_password_hash
-import smtplib
-import ssl
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
-from random import randint
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.engine import URL
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.serving import WSGIRequestHandler
+
 from model_converter import ModelConverter
 
-# =============================================================================
-# Инициализация приложения и конфигурация
-# =============================================================================
 
-# Создаем приложение с относительной конфигурацией
-app = Flask(__name__, instance_relative_config=True)
-MODELS_FOLDER = Path(app.static_folder) / "models"
-app.config["SECRET_KEY"] = os.environ.get("STRUCTO_SECRET_KEY") or token_hex(32)
-app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
-app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app = Flask(__name__, instance_relative_config=True, static_folder=None)
+STATIC_ROOT = Path(app.root_path) / "static"
+secret_key = os.environ.get("STRUCTO_SECRET_KEY") or token_hex(32)
+if len(secret_key.encode()) < 32:
+    raise RuntimeError("STRUCTO_SECRET_KEY должен содержать не менее 32 байт")
+app.config.update(
+    SECRET_KEY=secret_key,
+    TRUSTED_HOSTS=["127.0.0.1", "localhost", "[::1]"],
+    SESSION_COOKIE_NAME="structo_session",
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=os.environ.get("STRUCTO_SECURE_COOKIES") == "1",
+    SESSION_REFRESH_EACH_REQUEST=False,
+    PERMANENT_SESSION_LIFETIME=timedelta(hours=8),
+    MAX_CONTENT_LENGTH=16 * 1024,
+    SQLALCHEMY_ENGINE_OPTIONS={"hide_parameters": True},
+    ARTIFACT_ROOT=Path(app.instance_path) / "artifacts",
+)
 
-# Local development uses a separate database. The historical SQLite is a backup.
+# Only a separate local development database is supported in this baseline.
 local_db = os.environ.get("STRUCTO_LOCAL_DB")
 if local_db:
     db_file = Path(local_db).resolve()
     backup = Path(app.instance_path) / "users.db"
     if db_file == backup.resolve() or (db_file.exists() and backup.exists() and db_file.samefile(backup)):
         raise RuntimeError("Выберите отдельный SQLite-файл для разработки")
-    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_file.as_posix()}"
+    app.config["SQLALCHEMY_DATABASE_URI"] = URL.create("sqlite", database=str(db_file))
 else:
     app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite://"
 
-SMTP_HOST = os.environ.get("STRUCTO_SMTP_HOST")
-SMTP_USER = os.environ.get("STRUCTO_SMTP_USER")
-SMTP_PASSWORD = os.environ.get("STRUCTO_SMTP_PASSWORD")
-SMTP_ENABLED = bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD)
+    # In-memory SQLite shares one connection across Flask-SQLAlchemy sessions.
+    # Hold the lock through Flask's teardown, when the session is rolled back or closed.
+    memory_request_lock = Lock()
+    flask_wsgi_app = app.wsgi_app
+
+    def serialized_wsgi_app(environ, start_response):
+        with memory_request_lock:
+            return flask_wsgi_app(environ, start_response)
+
+    app.wsgi_app = serialized_wsgi_app
 
 db = SQLAlchemy(app)
+AUTH_LIMIT = 5
+AUTH_WINDOW_SECONDS = 60
+auth_attempts = defaultdict(deque)
+auth_attempts_lock = Lock()
+active_sessions = {}
+active_sessions_lock = Lock()
+DUMMY_PASSWORD_HASH = generate_password_hash(token_hex(32), method="pbkdf2:sha256")
+MODEL_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,139}")
+CONVERTED_EXTENSIONS = {item["extension"] for item in ModelConverter.SUPPORTED_FORMATS.values()}
+PUBLIC_ASSETS = {
+    "account.js", "scripts.js", "styles.css", "subscriptions.js", "subscriptions.css",
+    "css/generator.css", "css/prompt_guide.css", "js/CustomOBJLoader.js", "js/prompt_guide.js", "js/structo.js",
+    "pictures/mfavicon.ico", "vendor/three.min.js", "vendor/OrbitControls.js", "vendor/OBJLoader.js",
+    "pictures/model-preview.svg", "pictures/demo-preview.svg",
+}
+
 
 class User(db.Model):
-    """Модель пользователя."""
     id = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(150), unique=True, nullable=False)
     password = db.Column(db.String(150), nullable=False)
@@ -53,683 +93,507 @@ class User(db.Model):
     display_name = db.Column(db.String(150))
     subscription = db.Column(db.Integer, default=1)
 
+
 class DownloadedFile(db.Model):
-    """Модель загруженного файла."""
     id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
     filename = db.Column(db.String(150), nullable=False)
-    prompt = db.Column(db.String(500))  # Добавляем сохранение промпта
-    download_time = db.Column(db.DateTime, default=datetime.utcnow)
+    prompt = db.Column(db.String(500))
+    download_time = db.Column(db.DateTime, default=lambda: datetime.now(timezone.utc))
 
-@app.route('/')
+
+class ArtifactNamespace(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    token = db.Column(db.String(32), nullable=False)
+
+
+def init_local_db():
+    db.create_all()
+    # Keep the namespace with the database, including when its file is moved.
+    # Replacing a database at the same path creates a new namespace.
+    table = ArtifactNamespace.__table__
+    statement = insert(table).values(id=1, token=token_hex(16)).on_conflict_do_nothing(
+        index_elements=[table.c.id],
+    )
+    with db.engine.begin() as connection:
+        connection.execute(statement)
+
+
+def json_object():
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400, description="Ожидается JSON-объект")
+    return data
+
+
+def session_signature(password_hash):
+    return hmac.digest(app.secret_key.encode(), password_hash.encode(), hashlib.sha256).hex()
+
+
+def reset_session_cookie():
+    lang = session.get("lang", "ru")
+    session.clear()
+    session["lang"] = lang
+    session["csrf_token"] = token_hex(32)
+
+
+def clear_session():
+    with active_sessions_lock:
+        active_sessions.pop(session.get("auth_id"), None)
+    reset_session_cookie()
+
+
+def sign_in(user, remember):
+    clear_session()
+    auth_id = token_hex(32)
+    with active_sessions_lock:
+        now = monotonic()
+        expired = [key for key, deadline in active_sessions.items() if deadline <= now]
+        for key in expired:
+            del active_sessions[key]
+        active_sessions[auth_id] = now + app.permanent_session_lifetime.total_seconds()
+    session["auth_id"] = auth_id
+    session["user_id"] = user.id
+    session["auth_signature"] = session_signature(user.password)
+    session.permanent = remember
+
+
+@app.before_request
+def protect_request():
+    try:
+        loopback = ip_address(request.remote_addr).is_loopback
+    except ValueError:
+        loopback = False
+    if not loopback:
+        abort(403)
+
+    if request.url_rule is None:
+        return
+
+    if request.method not in {"GET", "HEAD", "OPTIONS"}:
+        expected = session.get("csrf_token")
+        supplied = request.headers.get("X-CSRF-Token", "")
+        if not (expected and supplied.isascii() and hmac.compare_digest(expected, supplied)):
+            abort(403, description="Недействительный CSRF-токен")
+
+    g.user = None
+    # Logout can revoke the session ID even if its password signature has changed.
+    if request.endpoint not in {"static", "logout"} and "user_id" in session:
+        with active_sessions_lock:
+            active = active_sessions.get(session.get("auth_id"), 0) > monotonic()
+        user = db.session.get(User, session["user_id"]) if active else None
+        if user and hmac.compare_digest(session.get("auth_signature", ""), session_signature(user.password)):
+            g.user = user
+        else:
+            reset_session_cookie()
+
+
+@app.context_processor
+def script_nonce():
+    g.script_nonce = token_hex(24)
+    return {"script_nonce": g.script_nonce}
+
+
+@app.after_request
+def protect_response(response):
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    nonce = f" 'nonce-{g.script_nonce}'" if "script_nonce" in g else ""
+    response.headers["Content-Security-Policy"] = (
+        f"default-src 'self'; script-src 'self'{nonce}; script-src-attr 'none'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; object-src 'none'; frame-ancestors 'none'; "
+        "base-uri 'none'; form-action 'self'"
+    )
+    if request.endpoint != "static":
+        response.headers["Cache-Control"] = "no-store"
+    if response.mimetype == "text/html" and request.endpoint and request.method == "GET" and response.status_code == 200:
+        session.setdefault("csrf_token", token_hex(32))
+    token = session.get("csrf_token") if session.accessed else None
+    if token and token != request.cookies.get("structo_csrf"):
+        response.set_cookie(
+            "structo_csrf", token, secure=app.config["SESSION_COOKIE_SECURE"],
+            samesite=app.config["SESSION_COOKIE_SAMESITE"],
+        )
+    return response
+
+
+@app.errorhandler(Exception)
+def request_error(error):
+    if isinstance(error, HTTPException):
+        if request.method in {"GET", "HEAD", "OPTIONS"}:
+            return error
+        return jsonify(success=False, message=error.description, error=error.description), error.code
+    app.logger.error("Request failed")
+    return jsonify(success=False, message="Внутренняя ошибка сервера"), 500
+
+
+def throttle_auth():
+    # The app only accepts loopback connections, so each route has one shared budget.
+    with auth_attempts_lock:
+        now = monotonic()
+        attempts = auth_attempts[request.endpoint]
+        while attempts and attempts[0] <= now - AUTH_WINDOW_SECONDS:
+            attempts.popleft()
+        if len(attempts) >= AUTH_LIMIT:
+            seconds = max(1, int(attempts[0] + AUTH_WINDOW_SECONDS - now) + 1)
+            response = jsonify(success=False, message="Слишком много попыток. Попробуйте позже.")
+            response.headers["Retry-After"] = str(seconds)
+            response.status_code = 429
+            return response
+        attempts.append(now)
+
+
+def require_user():
+    if g.user is None:
+        abort(401, description="Не авторизован")
+    return g.user
+
+
+def safe_path(root, *parts):
+    candidate = root.joinpath(*parts)
+    try:
+        # Only exact paths are allowed, including every parent directory.
+        if candidate.is_relative_to(root) and candidate.resolve() == candidate:
+            return candidate
+    except (OSError, RuntimeError, ValueError):
+        pass
+    abort(404)
+
+
+def user_artifact_directory(user):
+    namespace = db.session.get(ArtifactNamespace, 1)
+    if namespace is None or not re.fullmatch(r"[a-f0-9]{32}", namespace.token):
+        abort(404)
+    return safe_path(app.config["ARTIFACT_ROOT"], namespace.token, str(user.id))
+
+
+def artifact_path(filename, *, converted=False):
+    user = require_user()
+    name = Path(filename)
+    allowed = CONVERTED_EXTENSIONS if converted else {".obj"}
+    if (
+        not MODEL_STEM.fullmatch(name.stem)
+        or (not converted and len(name.stem) > 120)
+        or name.suffix.lower() not in allowed
+        or name.name != filename
+        or PureWindowsPath(filename).is_reserved()
+        or "/" in filename or "\\" in filename
+    ):
+        abort(404)
+    parts = ("converted", filename) if converted else (filename,)
+    path = safe_path(user_artifact_directory(user), *parts)
+    try:
+        info = path.stat()
+    except OSError:
+        abort(404)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        abort(404)
+    return path
+
+
+@app.get("/static/<path:filename>")
+def static(filename):
+    if filename not in PUBLIC_ASSETS:
+        abort(404)
+    path = safe_path(STATIC_ROOT, *filename.split("/"))
+    if not path.is_file():
+        abort(404)
+    return send_file(path)
+
+
+@app.get("/")
 def index():
-    lang = session.get('lang', 'ru')  
-    return render_template('index.html', lang=lang)
+    return render_template("index.html", lang=session.get("lang", "ru"))
 
-@app.route('/prompt_guide')
+
+@app.get("/prompt_guide")
 def prompt_guide():
-    lang = session.get('lang', 'ru')
-    return render_template('prompt_guide.html', lang=lang)
+    return render_template("prompt_guide.html", lang=session.get("lang", "ru"))
 
-@app.route('/about')
+
+@app.get("/about")
 def about():
-    lang = session.get('lang', 'ru')
-    return render_template('about.html', lang=lang)
+    return render_template("about.html", lang=session.get("lang", "ru"))
 
-@app.route('/generate')
+
+@app.get("/generate")
 def main_page():
-    lang = session.get('lang', 'ru')
-    return render_template('main_page.html', lang=lang)
+    return render_template("main_page.html", lang=session.get("lang", "ru"))
 
-@app.route('/view_model')
+
+@app.get("/view_model")
 def view_model():
-    """Страница для просмотра сгенерированной модели"""
-    prompt = request.args.get('prompt', 'Без описания')
-    filename = request.args.get('filename', '')
-    model_url = url_for('serve_model', filename=filename) if filename and filename == Path(filename).name else ''
-    download_url = url_for('download_model', filename=filename) if model_url else ''
-    
-    # Если нет URL модели, перенаправляем на главную
-    if not model_url:
-        return redirect(url_for('main_page'))
-    
-    # Форматируем время создания (текущее время для простоты)
-    created_at = datetime.now().strftime("%d.%m.%Y, %H:%M")
-    
+    if g.user is None or not request.args.get("filename"):
+        return redirect(url_for("main_page"))
+    filename = request.args["filename"]
+    artifact_path(filename)
     return render_template(
-        'view_model.html',
-        prompt=prompt,
+        "view_model.html",
+        prompt=request.args.get("prompt", "Без описания"),
         filename=filename,
-        model_url=model_url,
-        download_url=download_url,
-        created_at=created_at
+        model_url=url_for("serve_model", filename=filename),
+        download_url=url_for("download_model", filename=filename),
     )
 
-# =============================================================================
-# Маршруты для аутентификации
-# =============================================================================
 
-@app.route('/auth_status', methods=['GET'])
+@app.get("/auth_status")
 def auth_status():
-    """Проверка статуса авторизации"""
-    try:
-        if 'user_id' not in session:
-            return jsonify({'authenticated': False}), 200
-            
-        user = db.session.get(User, session['user_id'])
-        if not user:
-            return jsonify({'authenticated': False}), 200
-            
-        return jsonify({
-            'authenticated': True,
-            'username': user.username
-        }), 200
-        
-    except Exception as e:
-        print(f"[ERROR] Ошибка при проверке авторизации: {str(e)}")
-        return jsonify({
-            'authenticated': False,
-            'error': str(e)
-        }), 500
+    if g.user is None:
+        return jsonify(authenticated=False)
+    return jsonify(authenticated=True, username=g.user.username)
 
-@app.route('/auth', methods=['POST'])
+
+@app.post("/auth")
 def auth():
-    print("[DEBUG] Получен запрос на /auth")
-    print("[DEBUG] Content-Type:", request.headers.get('Content-Type'))
-    
-    try:
-        data = request.get_json(silent=True)
-        if not isinstance(data, dict):
-            return jsonify(success=False, message='Ожидается JSON-объект'), 400
-        action = data.get('action')
-        print(f"[DEBUG] Action: {action}")
+    limited = throttle_auth()
+    if limited is not None:
+        return limited
+    data = json_object()
+    action = data.get("action")
+    if action in ("register", "resend_code"):
+        return jsonify(success=False, message="Регистрация по email отключена"), 503
+    if action != "login":
+        abort(400, description="Неизвестное действие")
+    username = data.get("username")
+    password = data.get("password")
+    if not isinstance(username, str) or not 1 <= len(username) <= 150:
+        abort(400, description="Укажите логин и пароль")
+    if not isinstance(password, str) or not 1 <= len(password) <= 1024:
+        abort(400, description="Укажите логин и пароль")
 
-        if action == 'login':
-            username = data.get('username')
-            password = data.get('password')
-            remember_me = data.get('remember_me', False)
-            user = User.query.filter_by(username=username).first()
-            if user and isinstance(password, str) and check_password_hash(user.password, password):
-                session['user_id'] = user.id
-                session.permanent = remember_me
-                return jsonify({'success': True})
-            return jsonify({'success': False, 'message': 'Неверный логин или пароль'}), 401
+    user = User.query.filter_by(username=username).first()
+    if not check_password_hash(user.password if user else DUMMY_PASSWORD_HASH, password) or user is None:
+        app.logger.info("Login rejected")
+        return jsonify(success=False, message="Неверный логин или пароль"), 401
 
-        elif action == 'register':
-            if not SMTP_ENABLED:
-                return jsonify(success=False, message='Регистрация по email отключена'), 503
-            username = data.get('username')
-            password = data.get('password')
-            email = data.get('email')
-            confirmation_code = randint(100000, 999999)
-            print(f"[DEBUG] Регистрация пользователя: {username}, {email}")
-            
-            if User.query.filter_by(username=username).first():
-                response = jsonify({'success': False, 'message': 'Пользователь с таким логином уже существует'})
-                print("[DEBUG] Ответ:", response.get_data(as_text=True))
-                return response, 400
-
-            password_hash = generate_password_hash(password, method='pbkdf2:sha256', salt_length=16)
-            new_user = User(username=username, password=password_hash, email=email, confirmation_code=confirmation_code)
-            db.session.add(new_user)
-            db.session.commit()
+    sign_in(user, data.get("remember_me") is True)
+    app.logger.info("Login accepted")
+    return jsonify(success=True)
 
 
-            try:
-                msg = MIMEMultipart()
-                msg['From'] = SMTP_USER
-                msg['To'] = email
-                msg['Subject'] = "Добро пожаловать!"
-
-                body = f"""
-                Здравствуйте, {username}!
-                Спасибо за регистрацию на проекте Structo.
-                
-                Для завершения регистрации введите код подтверждения на сайте: {confirmation_code}
-
-                Если Вы не регистрировались на нашем сайте, проигнорируйте это письмо.
-                
-                С уважением,
-                Команда поддержки Pyan Inc.
-                """
-                msg.attach(MIMEText(body, 'plain', 'utf-8'))  
-
-                with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=10, context=ssl.create_default_context()) as server:
-                    server.login(SMTP_USER, SMTP_PASSWORD)
-                    server.send_message(msg)
-                
-                print(f"[DEBUG] Письмо успешно отправлено на {email}")
-
-            except Exception as e:
-                print(f"[ERROR] Ошибка при отправке письма: {str(e)}")
-                return jsonify({'success': False, 'message': str(e)}), 500
-            
-            response = jsonify({'success': True})
-            print("[DEBUG] Ответ:", response.get_data(as_text=True))
-            return response
-        
-        elif action == 'resend_code':
-            if not SMTP_ENABLED:
-                return jsonify(success=False, message='Отправка email отключена'), 503
-            email = data.get('email')
-            confirmation_code = randint(100000, 999999)
-            print(f"[DEBUG] Отправка кода подтверждения на {email}")
-            
-
-            user = User.query.filter_by(email=email).first()
-            if user is None:
-                return jsonify(success=False, message='Пользователь не найден'), 404
-
-            user.confirmation_code = confirmation_code
-            db.session.commit()
-
-            try:
-                msg = MIMEMultipart()
-                msg['From'] = SMTP_USER
-                msg['To'] = email
-                msg['Subject'] = "Повторный код подтверждения"
-
-                body = f"""
-                Высылаем Вам новый код подтверждения для регистрации на сайте: {confirmation_code}
-
-                Если Вы не регистрировались на нашем сайте, проигнорируйте это письмо.
-                
-                С уважением,
-                Команда поддержки Pyan Inc.
-                """
-                msg.attach(MIMEText(body, 'plain', 'utf-8'))  
-
-                with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=10, context=ssl.create_default_context()) as server:
-                    server.login(SMTP_USER, SMTP_PASSWORD)
-                    server.send_message(msg)
-                
-                print(f"[DEBUG] Письмо успешно отправлено на {email}")
-
-            except Exception as e:
-                print(f"[ERROR] Ошибка при отправке письма: {str(e)}")
-                return jsonify({'success': False, 'message': str(e)}), 500
-            
-            response = jsonify({'success': True})
-            print("[DEBUG] Ответ:", response.get_data(as_text=True))
-            return response
-            
-        return jsonify(success=False, message='Неизвестное действие'), 400
-
-    except Exception as e:
-        print(f"[ERROR] Ошибка при обработке запроса: {str(e)}")
-        return jsonify({'success': False, 'message': str(e)}), 500
-
-@app.route('/logout', methods=['GET'])
+@app.post("/logout")
 def logout():
-    session.pop('user_id', None)
-    return jsonify({'success': True})
+    clear_session()
+    return jsonify(success=True)
 
-@app.route('/set_language', methods=['POST', 'GET'])
+
+@app.get("/set_language")
+def get_language():
+    return jsonify(lang=session.get("lang", "ru"))
+
+
+@app.post("/set_language")
 def set_language():
-    try:
-        if request.method == 'POST':
-            
-            data = request.get_json()
-                
-            lang = data.get('lang')
-                
-            session['lang'] = lang
-            return jsonify({'success': True, 'lang': lang})
-        else:
-            lang = session.get('lang', 'ru')
-            return jsonify({'lang': lang})
-    except Exception as e:
-        return jsonify({'error': f'Внутренняя ошибка сервера: {str(e)}'}), 500
+    lang = json_object().get("lang")
+    if lang not in ("ru", "en"):
+        abort(400, description="Укажите поддерживаемый язык")
+    if lang != session.get("lang", "ru"):
+        session["lang"] = lang
+    return jsonify(success=True, lang=lang)
 
-def get_translation(key):
-    translations = {
-        'en': {
-            'welcome': 'Welcome to your profile!',
-            'logout_success': 'You have successfully logged out.',
-        },
-        'ru': {
-            'welcome': 'Добро пожаловать в личный кабинет!',
-            'logout_success': 'Вы успешно вышли из системы.',
-        },
-    }
-    lang = session.get('lang', 'ru')
-    return translations[lang].get(key, key)
 
-# =============================================================================
-# Маршруты для работы с генератором моделей
-# =============================================================================
-
-@app.route('/check_generator_status')
-@app.route('/proxy/health')
-@app.route('/generation_progress')
-@app.route('/proxy/progress')
-@app.route('/generate_model', methods=['POST'])
-@app.route('/proxy/generate', methods=['POST'])
-@app.route('/proxy/download/<path:filename>')
-def generator_unavailable(filename=None):
+@app.get("/check_generator_status")
+@app.get("/generation_progress")
+@app.post("/generate_model")
+def generator_unavailable():
     return jsonify(status="error", success=False, gpu_available=False,
                    message="Веб-генерация пока отключена. Shap-E запускается отдельно."), 503
 
 
-@app.route('/models/<filename>')
+@app.get("/models/<filename>")
 def serve_model(filename):
-    return send_from_directory(MODELS_FOLDER, filename, mimetype="model/obj")
+    return send_file(artifact_path(filename), mimetype="model/obj")
 
 
-@app.route('/download_model/<filename>')
+@app.get("/download_model/<filename>")
 def download_model(filename):
-    response = send_from_directory(MODELS_FOLDER, filename, as_attachment=True)
-    if request.method == "GET" and "user_id" in session:
-        user_id = session["user_id"]
-        existing = DownloadedFile.query.filter_by(user_id=user_id, filename=filename).first()
-        if existing is None:
-            db.session.add(DownloadedFile(
-                user_id=user_id, filename=filename, prompt=request.args.get("prompt", "")[:500],
-            ))
-            db.session.commit()
-    return response
+    return send_file(artifact_path(filename), as_attachment=True)
 
 
-@app.route('/check_confirmation', methods=['GET'])
+@app.get("/check_confirmation")
 def check_confirmation():
-    """Проверка подтверждения аккаунта"""
-    try:
-        if 'user_id' not in session:
-            return jsonify({'confirmed': False}), 200
-            
-        user = db.session.get(User, session['user_id'])
-        if not user:
-            return jsonify({'confirmed': False}), 200
-            
-        return jsonify({
-            'confirmed': bool(user.confirmed),
-            'username': user.username
-        }), 200
-        
-    except Exception as e:
-        print(f"[ERROR] Ошибка при проверке подтверждения: {str(e)}")
-        return jsonify({
-            'confirmed': False,
-            'error': str(e)
-        }), 500
+    if g.user is None:
+        return jsonify(confirmed=False)
+    return jsonify(confirmed=bool(g.user.confirmed), username=g.user.username)
 
-@app.route('/verify_code', methods=['POST'])
-def verify_code():
-    """Проверка кода подтверждения, отправленного по email"""
-    try:
-        data = request.get_json()
-        username = data.get('username')
-        code = data.get('code')
-        
-        if not username or not code:
-            return jsonify({
-                'success': False,
-                'message': 'Не указано имя пользователя или код подтверждения'
-            }), 400
-            
-        user = User.query.filter_by(username=username).first()
-        if not user:
-            return jsonify({
-                'success': False,
-                'message': 'Пользователь не найден'
-            }), 404
-            
-        # Проверяем код подтверждения
-        if str(user.confirmation_code) == str(code):
-            # Обновляем статус подтверждения
-            user.confirmed = 1
-            db.session.commit()
-            
-            return jsonify({
-                'success': True,
-                'message': 'Регистрация успешно подтверждена'
-            }), 200
-        else:
-            return jsonify({
-                'success': False,
-                'message': 'Неверный код подтверждения'
-            }), 400
-            
-    except Exception as e:
-        print(f"[ERROR] Ошибка при проверке кода подтверждения: {str(e)}")
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        }), 500
 
-def generate_random_password(length=12):
-    """Генерация случайного пароля заданной длины"""
-    import string
-    import random
-    
-    # Символы для генерации пароля
-    characters = string.ascii_letters + string.digits + "!@#$%^&*"
-    
-    # Генерируем пароль
-    password = ''.join(random.choice(characters) for i in range(length))
-    
-    # Проверяем, что пароль содержит хотя бы одну цифру и один специальный символ
-    while (not any(c.isdigit() for c in password) or 
-           not any(c in "!@#$%^&*" for c in password)):
-        password = ''.join(random.choice(characters) for i in range(length))
-    
-    return password
+@app.post("/verify_code", endpoint="verify_code")
+@app.post("/reset_password", endpoint="reset_password")
+def email_action_unavailable():
+    limited = throttle_auth()
+    if limited is not None:
+        return limited
+    return jsonify(success=False, message="Подтверждение и восстановление по email отключены"), 503
 
-@app.route('/reset_password', methods=['POST'])
-def reset_password():
-    if not SMTP_ENABLED:
-        return jsonify(success=False, message='Восстановление по email отключено'), 503
-    """Обработчик сброса пароля"""
-    try:
-        data = request.get_json()
-        username = data.get('username')
-        
-        if not username:
-            return jsonify({
-                'success': False,
-                'message': 'Не указано имя пользователя'
-            }), 400
-            
-        # Находим пользователя
-        user = User.query.filter_by(username=username).first()
-        if not user:
-            return jsonify({
-                'success': False,
-                'message': 'Пользователь не найден'
-            }), 404
-            
-        # Генерируем новый пароль
-        new_password = generate_random_password()
-        
-        # Хешируем новый пароль
-        password_hash = generate_password_hash(new_password, method='pbkdf2:sha256', salt_length=16)
-        
-        # Обновляем пароль в базе данных
-        user.password = password_hash
-        db.session.commit()
-        
-        # Отправляем новый пароль на почту
-        
-        try:
-            msg = MIMEMultipart()
-            msg['From'] = SMTP_USER
-            msg['To'] = user.email
-            msg['Subject'] = "Восстановление пароля"
-            
-            body = f"""
-            Здравствуйте, {username}!
-            
-            Вы запросили восстановление пароля на сайте Structo.
-            Ваш новый пароль: {new_password}
-            
-            Рекомендуем сменить этот пароль после входа в систему.
-            
-            Если вы не запрашивали восстановление пароля, пожалуйста, немедленно свяжитесь с поддержкой.
-            
-            С уважением,
-            Команда поддержки Pyan Inc.
-            """
-            msg.attach(MIMEText(body, 'plain', 'utf-8'))
-            
-            with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=10, context=ssl.create_default_context()) as server:
-                server.login(SMTP_USER, SMTP_PASSWORD)
-                server.send_message(msg)
-                
-            print(f"[DEBUG] Письмо с новым паролем успешно отправлено на {user.email}")
-            
-            return jsonify({
-                'success': True,
-                'message': 'Новый пароль отправлен на вашу почту',
-                'email': user.email
-            }), 200
-            
-        except Exception as e:
-            print(f"[ERROR] Ошибка при отправке письма: {str(e)}")
-            return jsonify({
-                'success': False,
-                'message': 'Ошибка при отправке письма с новым паролем'
-            }), 500
-            
-    except Exception as e:
-        print(f"[ERROR] Ошибка при сбросе пароля: {str(e)}")
-        return jsonify({
-            'success': False,
-            'error': str(e)
-        }), 500
 
-# =============================================================================
-# Личный кабинет
-# =============================================================================
-
-@app.route('/account')
+@app.get("/account")
 def account():
-    """Страница личного кабинета пользователя"""
-    if 'user_id' not in session:
-        return redirect(url_for('main_page'))
-    lang = session.get('lang', 'ru')
-    return render_template('account.html', lang=lang)
+    if g.user is None:
+        return redirect(url_for("main_page"))
+    return render_template("account.html", lang=session.get("lang", "ru"))
 
-@app.route('/user_profile', methods=['GET'])
+
+@app.get("/user_profile")
 def user_profile():
-    """API для получения данных профиля пользователя"""
-    if 'user_id' not in session:
-        return jsonify({'success': False, 'message': 'Не авторизован'}), 401
-    
-    try:
-        user = db.session.get(User, session['user_id'])
-        if not user:
-            return jsonify({'success': False, 'message': 'Пользователь не найден'}), 404
-        
-        return jsonify({
-            'success': True,
-            'username': user.username,
-            'email': user.email,
-            'display_name': user.display_name,
-            'confirmed': user.confirmed == 1
-        })
-    except Exception as e:
-        print(f"[ERROR] Ошибка при получении профиля: {str(e)}")
-        return jsonify({'success': False, 'message': str(e)}), 500
+    user = require_user()
+    return jsonify(success=True, username=user.username, email=user.email,
+                   display_name=user.display_name, confirmed=bool(user.confirmed))
 
-@app.route('/user_models', methods=['GET'])
+
+@app.get("/user_models")
 def user_models():
-    """API для получения списка моделей пользователя"""
-    if 'user_id' not in session:
-        return jsonify({'success': False, 'message': 'Не авторизован'}), 401
-    
-    try:
-        user_id = session['user_id']
-        models = DownloadedFile.query.filter_by(user_id=user_id).order_by(DownloadedFile.download_time.desc()).all()
-        
-        models_list = []
-        for model in models:
-            models_list.append({
-                'id': model.id,
-                'filename': model.filename,
-                'prompt': model.prompt,
-                'created_at': model.download_time.isoformat()
-            })
-        
-        return jsonify({
-            'success': True,
-            'models': models_list
+    user = require_user()
+    records = DownloadedFile.query.filter_by(user_id=user.id).order_by(DownloadedFile.download_time.desc()).all()
+    models = []
+    for record in records:
+        try:
+            artifact_path(record.filename, converted=True)
+        except HTTPException as error:
+            if error.code == 404:
+                continue
+            raise
+        models.append({
+            "id": record.id, "filename": record.filename, "prompt": record.prompt,
+            "created_at": record.download_time.isoformat(), "converted": True,
         })
-    except Exception as e:
-        print(f"[ERROR] Ошибка при получении моделей: {str(e)}")
-        return jsonify({'success': False, 'message': str(e)}), 500
+    directory = user_artifact_directory(user)
+    for file in sorted(directory.glob("*.obj")):
+        try:
+            artifact_path(file.name)
+        except HTTPException as error:
+            if error.code == 404:
+                continue
+            raise
+        models.append({"filename": file.name, "prompt": file.stem, "converted": False})
+    return jsonify(success=True, models=models)
 
-@app.route('/change_password', methods=['POST'])
+
+@app.post("/change_password")
 def change_password():
-    """API для изменения пароля пользователя"""
-    if 'user_id' not in session:
-        return jsonify({'success': False, 'message': 'Не авторизован'}), 401
-    
-    try:
-        data = request.get_json()
-        current_password = data.get('current_password')
-        new_password = data.get('new_password')
-        
-        if not current_password or not new_password:
-            return jsonify({'success': False, 'message': 'Необходимо указать текущий и новый пароль'}), 400
-        
-        user = db.session.get(User, session['user_id'])
-        if not user:
-            return jsonify({'success': False, 'message': 'Пользователь не найден'}), 404
-        
-        # Проверка текущего пароля
-        if not check_password_hash(user.password, current_password):
-            return jsonify({'success': False, 'message': 'Неверный текущий пароль'}), 401
-        
-        # Хеширование и сохранение нового пароля
-        password_hash = generate_password_hash(new_password, method='pbkdf2:sha256', salt_length=16)
-        user.password = password_hash
+    user = require_user()
+    limited = throttle_auth()
+    if limited is not None:
+        return limited
+    data = json_object()
+    current_password = data.get("current_password")
+    new_password = data.get("new_password")
+    if not isinstance(current_password, str) or not 1 <= len(current_password) <= 1024:
+        abort(400, description="Укажите текущий пароль")
+    if not isinstance(new_password, str) or not 8 <= len(new_password) <= 1024:
+        abort(400, description="Новый пароль должен содержать не менее 8 символов")
+    if not check_password_hash(user.password, current_password):
+        app.logger.info("Password change rejected")
+        return jsonify(success=False, message="Неверный текущий пароль"), 401
+    new_hash = generate_password_hash(new_password, method="pbkdf2:sha256")
+    with active_sessions_lock:
+        if active_sessions.get(session.get("auth_id"), 0) <= monotonic():
+            abort(401, description="Требуется вход")
+        updated = User.query.filter_by(id=user.id, password=user.password).update({"password": new_hash})
+        if not updated:
+            db.session.rollback()
+            abort(409, description="Пароль уже изменён")
         db.session.commit()
-        
-        return jsonify({'success': True, 'message': 'Пароль успешно изменен'})
-    except Exception as e:
-        print(f"[ERROR] Ошибка при изменении пароля: {str(e)}")
-        return jsonify({'success': False, 'message': str(e)}), 500
+        # Keep the original ID so logout can also revoke the updated cookie.
+        session["auth_signature"] = session_signature(new_hash)
+        session["csrf_token"] = token_hex(32)
+    app.logger.info("Password changed")
+    return jsonify(success=True, message="Пароль успешно изменён")
 
-@app.route('/update_profile', methods=['POST'])
+
+@app.post("/update_profile")
 def update_profile():
-    """API для обновления профиля пользователя"""
-    if 'user_id' not in session:
-        return jsonify({'success': False, 'message': 'Не авторизован'}), 401
-    
-    try:
-        data = request.get_json()
-        display_name = data.get('display_name')
-        
-        user = db.session.get(User, session['user_id'])
-        if not user:
-            return jsonify({'success': False, 'message': 'Пользователь не найден'}), 404
-        
-        # Обновление отображаемого имени
-        user.display_name = display_name
-        user.username = display_name
-        db.session.commit()
-        
-        return jsonify({
-            'success': True, 
-            'message': 'Профиль успешно обновлен',
-            'username': user.username,
-            'email': user.email,
-            'display_name': user.display_name
-        })
-    except Exception as e:
-        print(f"[ERROR] Ошибка при обновлении профиля: {str(e)}")
-        return jsonify({'success': False, 'message': str(e)}), 500
+    user = require_user()
+    name = json_object().get("display_name")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 150:
+        abort(400, description="Укажите отображаемое имя")
+    user.display_name = name.strip()
+    db.session.commit()
+    return jsonify(success=True, message="Профиль успешно обновлён", username=user.username,
+                   email=user.email, display_name=user.display_name)
 
-@app.route('/subscriptions')
+
+@app.get("/subscriptions")
 def subscriptions():
-    if 'user_id' not in session:
-        return redirect(url_for('main_page'))
-    user = db.session.get(User, session['user_id'])
-    subscription = user.subscription if user else 1
-    return render_template('subscriptions.html', subscription=subscription)
+    if g.user is None:
+        return redirect(url_for("main_page"))
+    return render_template("subscriptions.html", subscription=g.user.subscription)
 
-@app.route('/pay')
+
+@app.get("/pay")
 def pay():
-    plan = request.args.get('plan', '')
-    return render_template('pay.html', plan=plan)
+    return render_template("pay.html", plan=request.args.get("plan", ""))
 
-@app.route('/api/subscription')
+
+@app.get("/api/subscription")
+@app.get("/check_subscription")
 def api_subscription():
-    if 'user_id' not in session:
-        return jsonify({'subscription': 1})
-    user = db.session.get(User, session['user_id'])
-    return jsonify({'subscription': user.subscription if user else 1})
+    return jsonify(subscription=g.user.subscription if g.user else 1)
 
-@app.route('/translate', methods=['POST'])
+
+@app.post("/translate")
 def translate_text():
-
-    data = request.get_json(silent=True)
-    value = data.get("text") if isinstance(data, dict) else None
+    value = json_object().get("text")
     if not isinstance(value, str):
-        return jsonify(error="Укажите текст"), 400
+        abort(400, description="Укажите текст")
     if re.search(r"[А-Яа-яЁё]", value):
         return jsonify(error="Локальный перевод отключён. Введите промпт на английском"), 503
     return jsonify(translated_text=value)
 
 
-@app.route('/check_subscription')
-def check_subscription():
-    """Проверка статуса подписки пользователя"""
-    try:
-        if 'user_id' not in session:
-            return jsonify({
-                'subscription': 1,
-            }), 200
-            
-        user = db.session.get(User, session['user_id'])
-        if not user:
-            return jsonify({
-                'subscription': 1,
-            }), 200
-        
-        return jsonify({
-            'subscription': user.subscription,
-        }), 200
-        
-    except Exception as e:
-        print(f"[ERROR] Ошибка при проверке подписки: {str(e)}")
-        return jsonify({
-            'error': str(e)
-        }), 500
-
-# =============================================================================
-# Маршруты для конвертации 3D-моделей
-# =============================================================================
-
-@app.route('/api/formats', methods=['GET'])
+@app.get("/api/formats")
 def get_supported_formats():
-    """Получение списка поддерживаемых форматов для конвертации"""
-    formats = ModelConverter.get_supported_formats()
-    return jsonify({'formats': formats}), 200
+    return jsonify(formats=ModelConverter.get_supported_formats())
 
-@app.route('/api/convert/<filename>', methods=['POST'])
+
+@app.post("/api/convert/<filename>")
 def convert_model(filename):
-    """Конвертация модели в указанный формат"""
-    try:
-        data = request.get_json()
-        if not data or 'format' not in data:
-            return jsonify({'success': False, 'error': 'Не указан формат конвертации'}), 400
-        
-        target_format = data['format']
-        converter = ModelConverter(MODELS_FOLDER)
-        try:
-            result = converter.convert_model(filename, target_format)
-        finally:
-            converter.cleanup()
-        
-        if result['success']:
-            # Добавляем запись о скачивании в базу данных, если пользователь авторизован
-            if 'user_id' in session:
-                user_id = session['user_id']
-                prompt = data.get('prompt', 'Без описания')
-                
-                download_record = DownloadedFile(
-                    user_id=user_id,
-                    filename=result['filename'],
-                    prompt=prompt,
-                    download_time=datetime.utcnow()
-                )
-                db.session.add(download_record)
-                db.session.commit()
-            
-            return jsonify(result), 200
-        else:
-            return jsonify(result), 400
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    source = artifact_path(filename)
+    data = json_object()
+    target_format = data.get("format")
+    if not isinstance(target_format, str) or target_format not in ModelConverter.SUPPORTED_FORMATS:
+        abort(400, description="Неподдерживаемый формат")
+    prompt = data.get("prompt", "Без описания")
+    if not isinstance(prompt, str) or len(prompt) > 500:
+        abort(400, description="Некорректное описание модели")
+    safe_path(source.parent, "converted")
+    result = ModelConverter(source.parent).convert_model(source.name, target_format)
+    if not result["success"]:
+        abort(400, description="Не удалось конвертировать модель")
+    db.session.add(DownloadedFile(user_id=g.user.id, filename=result["filename"], prompt=prompt))
+    db.session.commit()
+    return jsonify(success=True, filename=result["filename"],
+                   url=url_for("download_converted_file", filename=result["filename"]))
 
-@app.route('/download_converted/<path:filename>')
+
+@app.get("/download_converted/<filename>")
 def download_converted_file(filename):
-    """Скачивание конвертированного файла"""
-    return send_from_directory(MODELS_FOLDER / "converted", filename, as_attachment=True)
+    return send_file(artifact_path(filename, converted=True), as_attachment=True)
 
 
-if __name__ == '__main__':
+class LocalRequestHandler(WSGIRequestHandler):
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        try:
+            # Werkzeug parses the target while building the WSGI environment.
+            urlsplit(self.path)
+        except ValueError:
+            self.send_error(400)
+            return False
+        return True
+
+    def send_error(self, code, message=None, explain=None):
+        # Parser-supplied messages can contain arbitrary request text.
+        super().send_error(code)
+
+    def log_request(self, code="-", size="-"):
+        self.log("info", "HTTP response %s, size %s", code, size)
+
+
+if __name__ == "__main__":
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)
+    app.logger.setLevel(logging.INFO)
     with app.app_context():
-        db.create_all()
-    app.run(host='127.0.0.1', port=5003)
+        init_local_db()
+    app.run(host="127.0.0.1", port=5003, debug=False, request_handler=LocalRequestHandler)

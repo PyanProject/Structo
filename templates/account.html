@@ -12,9 +12,10 @@
     <link rel="alternate icon" type="image/png" href="favicon.png">
 
     <!-- Подключаем библиотеки Three.js -->
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/OBJLoader.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+    <script src="{{ url_for('static', filename='vendor/three.min.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/OBJLoader.js') }}"></script>
+    <script src="{{ url_for('static', filename='vendor/OrbitControls.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/structo.js') }}"></script>
 </head>
 <body>
     <div id="loader-overlay">
@@ -55,8 +56,8 @@
             </div>
             <div class="header-right">
                 <div class="lang-selector">
-                    <button class="lang-btn" onclick="setAccountLanguage('ru')">RU</button>
-                    <button class="lang-btn" onclick="setAccountLanguage('en')">EN</button>
+                    <button class="lang-btn" data-action="account-language-ru">RU</button>
+                    <button class="lang-btn" data-action="account-language-en">EN</button>
                 </div>
                 <a href="{{ url_for('main_page') }}" id="gen-link" class="btn-link">Генератор</a>
             </div>
@@ -164,12 +165,6 @@
                         <p class="warning-text">Эти действия нельзя отменить. Будьте осторожны!</p>
                         <button id="logout-btn" class="btn-secondary">Выйти из аккаунта</button>
                     </div>
-
-                    <div class="settings-section support-section">
-                        <h3 id="support-link" class="section-title2">Поддержка</h3>
-                        <p id="support-text" class="support-text">Если у вас возникли вопросы или проблемы, наша команда поддержки всегда готова помочь!</p>
-                        <a id="support-mail" href="mailto:pyanprojects@gmail.com" class="btn-support">Связаться с поддержкой</a>
-                    </div>
                 </div>
             </div>
         </main>
@@ -184,17 +179,17 @@
         <!-- Модальное окно для восстановления пароля -->
     <div class="password-recovery-modal" id="password-recovery-modal">
         <div class="password-recovery-content">
-            <button class="close-recovery-modal" onclick="closeRecoveryModal()">&times;</button>
+            <button class="close-recovery-modal" data-action="close-recovery">&times;</button>
             <h2 class="password-recovery-title" id="rec-title">Восстановление пароля</h2>
             <h3 id="error-message-modal-recovery">Пароли не совпадают</h3>
             <h3 id="correct-message-modal-recovery">Пароль изменен успешно</h3>
             <p class="password-recovery-message" id="rec-msg">Введите ваш никнейм для восстановления пароля</p>
             <input type="text" id="recovery-username" class="password-recovery-input" placeholder="Никнейм">
-            <button class="password-recovery-button" id="rec-btn" onclick="submitPasswordRecovery()">Восстановить пароль</button>
+            <button class="password-recovery-button" id="rec-btn" data-action="submit-recovery">Восстановить пароль</button>
         </div>
     </div>
 
 
     <script src="{{ url_for('static', filename='account.js') }}"></script>
 </body>
-</html> 
+</html>
