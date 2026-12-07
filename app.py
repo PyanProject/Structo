@@ -10,8 +10,10 @@ from ipaddress import ip_address
 from pathlib import Path, PureWindowsPath
 from secrets import token_hex
 from threading import Lock
+from tempfile import NamedTemporaryFile
 from time import monotonic
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import click
 from flask import Flask, abort, g, jsonify, redirect, render_template, request, send_file, session, url_for
@@ -21,8 +23,10 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.serving import WSGIRequestHandler
 
+import generation_queue as queue
+from generation_artifacts import MAX_OBJ_BYTES
 from model_converter import ModelConverter
-from structo_db import ArtifactNamespace, AuditEvent, DownloadedFile, User, db, postgres_url
+from structo_db import ArtifactNamespace, AuditEvent, DownloadedFile, GenerationJob, User, db, postgres_url
 
 
 app = Flask(__name__, instance_relative_config=True, static_folder=None)
@@ -43,7 +47,10 @@ app.config.update(
     SQLALCHEMY_ENGINE_OPTIONS={"hide_parameters": True},
     SQLALCHEMY_DATABASE_URI=postgres_url(),
     ARTIFACT_ROOT=Path(app.instance_path) / "artifacts",
+    WORKER_TOKEN=os.environ.get("STRUCTO_WORKER_TOKEN", ""),
 )
+if app.config["WORKER_TOKEN"] and not re.fullmatch(r"[a-f0-9]{64}", app.config["WORKER_TOKEN"]):
+    raise RuntimeError("STRUCTO_WORKER_TOKEN must be 64 lowercase hexadecimal characters.")
 
 db.init_app(app)
 AUTH_LIMIT = 5
@@ -54,6 +61,8 @@ active_sessions = {}
 active_sessions_lock = Lock()
 DUMMY_PASSWORD_HASH = generate_password_hash(token_hex(32), method="pbkdf2:sha256")
 MODEL_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,139}")
+JOB_ARTIFACT = re.compile(r"job-([a-f0-9]{32})\.obj", re.IGNORECASE | re.ASCII)
+WORKER_ENDPOINTS = {"worker_claim", "worker_heartbeat", "worker_fail", "worker_complete"}
 CONVERTED_EXTENSIONS = {item["extension"] for item in ModelConverter.SUPPORTED_FORMATS.values()}
 PUBLIC_ASSETS = {
     "account.js", "scripts.js", "styles.css", "subscriptions.js", "subscriptions.css",
@@ -143,6 +152,15 @@ def protect_request():
         abort(403)
 
     if request.url_rule is None:
+        return
+
+    if request.endpoint in WORKER_ENDPOINTS:
+        token = app.config["WORKER_TOKEN"]
+        supplied = request.headers.get("Authorization", "")
+        if not token:
+            abort(503, description="Generation worker is disabled.")
+        if not supplied.isascii() or not hmac.compare_digest(supplied, f"Bearer {token}"):
+            abort(401, description="Worker authentication required.")
         return
 
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
@@ -243,11 +261,15 @@ def safe_path(root, *parts):
     abort(404)
 
 
-def user_artifact_directory(user):
+def owner_artifact_directory(owner_id):
     namespace = db.session.get(ArtifactNamespace, 1)
     if namespace is None or not re.fullmatch(r"[a-f0-9]{32}", namespace.token):
         abort(404)
-    return safe_path(app.config["ARTIFACT_ROOT"], namespace.token, str(user.id))
+    return safe_path(app.config["ARTIFACT_ROOT"], namespace.token, str(owner_id))
+
+
+def user_artifact_directory(user):
+    return owner_artifact_directory(user.id)
 
 
 def artifact_path(filename, *, converted=False):
@@ -263,6 +285,10 @@ def artifact_path(filename, *, converted=False):
         or "/" in filename or "\\" in filename
     ):
         abort(404)
+    if not converted and (artifact := JOB_ARTIFACT.fullmatch(filename)):
+        job = db.session.get(GenerationJob, UUID(hex=artifact[1]))
+        if job is None or job.owner_id != user.id or job.state != "succeeded" or queue.filename(job.id) != filename:
+            abort(404)
     parts = ("converted", filename) if converted else (filename,)
     path = safe_path(user_artifact_directory(user), *parts)
     try:
@@ -376,11 +402,125 @@ def set_language():
 
 
 @app.get("/check_generator_status")
-@app.get("/generation_progress")
+def generator_status():
+    return jsonify(status="available")
+
+
 @app.post("/generate_model")
-def generator_unavailable():
-    return jsonify(status="error", success=False, gpu_available=False,
-                   message="Веб-генерация пока отключена. Shap-E запускается отдельно."), 503
+def submit_generation():
+    user = require_user()
+    prompt = json_object().get("prompt")
+    if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 500 or not prompt.strip().isprintable():
+        abort(400, description="Enter a printable prompt of 1 to 500 characters.")
+    job = GenerationJob(owner_id=user.id, prompt=prompt.strip())
+    db.session.add(job)
+    db.session.flush()
+    status_url = url_for("generation_progress", job_id=job.id)
+    response = jsonify(success=True, job_id=job.id, status=job.state, status_url=status_url)
+    db.session.commit()
+    return response, 202, {"Location": status_url}
+
+
+@app.get("/generation_progress")
+def generation_progress_missing_id():
+    require_user()
+    abort(400, description="A generation job ID is required.")
+
+
+@app.get("/generation_progress/<uuid:job_id>")
+def generation_progress(job_id):
+    user = require_user()
+    scope = (GenerationJob.id == job_id, GenerationJob.owner_id == user.id)
+    expired = queue.expire_leases(*scope)
+    job = db.session.execute(db.select(GenerationJob).where(*scope)).scalar_one_or_none()
+    if job is None:
+        abort(404)
+    result = dict(job_id=job.id, status=job.state, attempts=job.attempts, prompt=job.prompt)
+    if job.state == "succeeded":
+        filename = queue.filename(job.id)
+        result.update(
+            filename=filename, model_url=url_for("serve_model", filename=filename),
+            download_url=url_for("download_model", filename=filename),
+        )
+    if expired:
+        db.session.commit()
+    return jsonify(result)
+
+
+@app.post("/worker/claim")
+def worker_claim():
+    job = queue.claim()
+    if job is None:
+        db.session.commit()
+        return "", 204
+    response = jsonify(job_id=job.id, prompt=job.prompt, lease_token=job.lease_token,
+                       attempt=job.attempts, lease_seconds=int(queue.LEASE.total_seconds()))
+    db.session.commit()
+    return response
+
+
+def worker_attempt(job_id):
+    try:
+        token = UUID(request.headers.get("X-Structo-Lease", ""))
+    except ValueError:
+        abort(409, description="Invalid or expired job lease.")
+    return queue.lock_attempt(job_id, token)
+
+
+def require_live_attempt(job, now):
+    if not queue.live(job, now):
+        abort(409, description="Invalid or expired job lease.")
+
+
+@app.post("/worker/jobs/<uuid:job_id>/heartbeat")
+def worker_heartbeat(job_id):
+    job = worker_attempt(job_id)
+    now = queue.database_time()
+    require_live_attempt(job, now)
+    job.lease_expires_at = now + queue.LEASE
+    db.session.commit()
+    return "", 204
+
+
+@app.post("/worker/jobs/<uuid:job_id>/fail")
+def worker_fail(job_id):
+    job = worker_attempt(job_id)
+    require_live_attempt(job, queue.database_time())
+    queue.retry_or_fail(job)
+    db.session.commit()
+    return "", 204
+
+
+@app.post("/worker/jobs/<uuid:job_id>/complete")
+def worker_complete(job_id):
+    request.max_content_length = MAX_OBJ_BYTES
+    content = request.get_data(cache=False)
+    job = worker_attempt(job_id)
+    # Keep the winning token so repeat delivery cannot rewrite the artifact.
+    if job is not None and job.state == "succeeded":
+        return "", 204
+    require_live_attempt(job, queue.database_time())
+    if not content or request.mimetype != "model/obj":
+        abort(400, description="An OBJ result is required.")
+    directory = owner_artifact_directory(job.owner_id)
+    path = safe_path(directory, queue.filename(job.id))
+    directory.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            require_live_attempt(job, queue.database_time())
+            staged.replace(path)
+            job.state = "succeeded"
+            job.lease_expires_at = None
+            db.session.commit()
+        finally:
+            stream.close()
+            staged.unlink(missing_ok=True)
+    return "", 204
 
 
 @app.get("/models/<filename>")

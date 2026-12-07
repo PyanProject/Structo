@@ -1,6 +1,7 @@
 import os
 from datetime import datetime, timezone
 from ipaddress import ip_address
+from uuid import uuid4
 
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import exc
@@ -78,3 +79,27 @@ class DownloadedFile(db.Model):
 class ArtifactNamespace(db.Model):
     id = db.Column(db.Integer, primary_key=True, autoincrement=False)
     token = db.Column(db.String(32), nullable=False)
+
+
+class GenerationJob(db.Model):
+    id = db.Column(db.Uuid, primary_key=True, default=uuid4)
+    owner_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    prompt = db.Column(db.String(500), nullable=False)
+    state = db.Column(db.String(9), nullable=False, server_default="queued")
+    attempts = db.Column(db.SmallInteger, nullable=False, server_default="0")
+    lease_token = db.Column(db.Uuid)
+    lease_expires_at = db.Column(db.DateTime(timezone=True))
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
+
+    __table_args__ = (
+        db.CheckConstraint("state IN ('queued', 'running', 'succeeded', 'failed')", name="generation_job_state"),
+        db.CheckConstraint("attempts BETWEEN 0 AND 3", name="generation_job_attempts"),
+        db.CheckConstraint(
+            "(state = 'running') = (lease_expires_at IS NOT NULL) AND "
+            "(state IN ('running', 'succeeded')) = (lease_token IS NOT NULL)",
+            name="generation_job_lease",
+        ),
+        db.Index("generation_job_queue", "created_at", "id", postgresql_where=db.text("state = 'queued'")),
+        db.Index("generation_job_single_running", "state", unique=True,
+                 postgresql_where=db.text("state = 'running'"), sqlite_where=db.text("state = 'running'")),
+    )

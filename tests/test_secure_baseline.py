@@ -200,9 +200,9 @@ class SecureBaselineTests(unittest.TestCase):
                     self.assertEqual(response.status_code, 200)
                     self.assertEqual(response.mimetype, "image/svg+xml")
         self.assertEqual(self.client.get("/account").status_code, 302)
-        self.assertEqual(self.client.get("/check_generator_status").status_code, 503)
-        self.assertEqual(self.client.get("/generation_progress").status_code, 503)
-        self.assertEqual(self.post("/generate_model", {"prompt": "synthetic cube"}).status_code, 503)
+        self.assertEqual(self.client.get("/check_generator_status").status_code, 200)
+        self.assertEqual(self.client.get("/generation_progress").status_code, 401)
+        self.assertEqual(self.post("/generate_model", {"prompt": "synthetic cube"}).status_code, 401)
         for path in ("/proxy/health", "/proxy/status", "/proxy/diagnose", "/proxy/progress",
                      "/proxy/download/demo.obj", "/proxy/serve_model/demo.obj", "/output/demo.obj",
                      "/static/models/converted/demo.stl",

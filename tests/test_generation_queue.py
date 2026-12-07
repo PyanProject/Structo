@@ -1,0 +1,233 @@
+import importlib.util
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from secrets import token_hex
+from tempfile import TemporaryDirectory
+from threading import Barrier
+import unittest
+from unittest.mock import patch
+from uuid import UUID
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
+from werkzeug.exceptions import HTTPException
+from werkzeug.security import generate_password_hash
+
+from generation_artifacts import MAX_OBJ_BYTES
+from generation_queue import MAX_ATTEMPTS, filename
+from structo_db import ArtifactNamespace, User, db, postgres_url
+
+
+ROOT = Path(__file__).resolve().parents[1]
+OBJ = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+
+
+@unittest.skipUnless(os.environ.get("STRUCTO_TEST_DATABASE_URL"), "Set STRUCTO_TEST_DATABASE_URL for PostgreSQL 17 tests")
+class GenerationQueueTests(unittest.TestCase):
+    def setUp(self):
+        url = postgres_url("STRUCTO_TEST_DATABASE_URL")
+        main = os.environ.get("STRUCTO_DATABASE_URL")
+        if not url.database.endswith("_test") or (main and url.database == make_url(main).database):
+            self.fail("Use a separate disposable PostgreSQL database with a name ending in _test.")
+        schema = "structo_queue_" + token_hex(8)
+        engine = create_engine(url, hide_parameters=True, connect_args={"connect_timeout": 5})
+        self.addCleanup(engine.dispose)
+        try:
+            with engine.begin() as connection:
+                self.assertEqual(int(connection.scalar(text("SHOW server_version_num"))) // 10000, 17)
+                self.assertFalse(inspect(connection).get_table_names(schema="public"),
+                                 "Use an empty disposable database for this test.")
+                connection.execute(text(f"CREATE SCHEMA {schema}"))
+        except OperationalError:
+            self.fail("Could not connect to the disposable PostgreSQL 17 database.")
+
+        def drop_schema():
+            with engine.begin() as connection:
+                connection.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+
+        self.addCleanup(drop_schema)
+        self.worker_token = token_hex(32)
+        environment = patch.dict(os.environ, {
+            "STRUCTO_DATABASE_URL": os.environ["STRUCTO_TEST_DATABASE_URL"],
+            "PGOPTIONS": f"-c search_path={schema}",
+            "STRUCTO_WORKER_TOKEN": self.worker_token,
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        command.upgrade(Config(str(ROOT / "alembic.ini")), "head")
+        spec = importlib.util.spec_from_file_location("structo_queue_test_app", ROOT / "app.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.app = module.app
+
+        @self.app.errorhandler(Exception)
+        def surface_unexpected_error(error):
+            if isinstance(error, HTTPException):
+                return module.request_error(error)
+            raise AssertionError(f"Unexpected request failure: {type(error).__name__}") from None
+
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.app.config.update(TESTING=True, ARTIFACT_ROOT=Path(temporary.name).resolve())
+        self.password = token_hex(16)
+        with self.app.app_context():
+            self.addCleanup(db.engine.dispose)
+            for username in ("demo-owner", "demo-other"):
+                db.session.add(User(username=username, email=f"{username}@example.invalid",
+                                    password=generate_password_hash(self.password, method="pbkdf2:sha256:1000")))
+            db.session.commit()
+        self.owner = self.sign_in("demo-owner")
+
+    def sign_in(self, username):
+        client = self.app.test_client()
+        self.assertEqual(client.get("/generate").status_code, 200)
+        self.assertEqual(self.user_post(client, "/auth", {
+            "action": "login", "username": username, "password": self.password,
+        }).status_code, 200)
+        return client
+
+    @staticmethod
+    def user_post(client, path, body):
+        return client.post(path, json=body, headers={"X-CSRF-Token": client.get_cookie("structo_csrf").value})
+
+    def submit(self):
+        response = self.user_post(self.owner, "/generate_model", {"prompt": "synthetic blue cube"})
+        self.assertEqual(response.status_code, 202)
+        self.assertEqual(response.headers["Location"], response.json["status_url"])
+        self.assertEqual(response.json["status"], "queued")
+        return response.json
+
+    def worker_post(self, action, job=None, **kwargs):
+        headers = {"Authorization": f"Bearer {self.worker_token}"}
+        path = "/worker/claim"
+        if job is not None:
+            headers["X-Structo-Lease"] = job["lease_token"]
+            path = f"/worker/jobs/{job['job_id']}/{action}"
+        return self.app.test_client().post(path, headers=headers, **kwargs)
+
+    def expire(self, job):
+        with self.app.app_context(), db.engine.begin() as connection:
+            connection.execute(text(
+                "UPDATE generation_job SET lease_expires_at = clock_timestamp() - interval '1 second' "
+                "WHERE id = :id"
+            ), {"id": UUID(job["job_id"])})
+
+    def complete(self, job, content=OBJ):
+        return self.worker_post("complete", job, data=content, content_type="model/obj")
+
+    def test_concurrent_claim_assigns_only_one_job(self):
+        first, second = self.submit(), self.submit()
+        start = Barrier(8)
+
+        def claim():
+            start.wait(timeout=10)
+            return self.worker_post("claim")
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            claims = list(pool.map(lambda _: claim(), range(8)))
+        self.assertEqual(sorted(response.status_code for response in claims), [200] + [204] * 7)
+        winner = next(response.json for response in claims if response.status_code == 200)
+        self.assertEqual(winner["job_id"], first["job_id"])
+        self.assertEqual(self.owner.get(first["status_url"]).json["status"], "running")
+        self.assertEqual(self.owner.get(second["status_url"]).json["status"], "queued")
+        self.assertEqual(self.complete(winner).status_code, 204)
+        self.assertEqual(self.worker_post("claim").json["job_id"], second["job_id"])
+
+    def test_heartbeat_expiry_and_bounded_retries(self):
+        job = self.submit()
+        claim = self.worker_post("claim").json
+        with self.app.app_context(), db.engine.begin() as connection:
+            connection.execute(text(
+                "UPDATE generation_job SET lease_expires_at = clock_timestamp() + interval '10 seconds'"
+            ))
+        self.assertEqual(self.worker_post("heartbeat", claim).status_code, 204)
+        with self.app.app_context(), db.engine.connect() as connection:
+            self.assertTrue(connection.scalar(text(
+                "SELECT lease_expires_at > clock_timestamp() + interval '10 seconds' FROM generation_job"
+            )))
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            self.assertEqual(claim["attempt"], attempt)
+            self.expire(claim)
+            self.assertEqual(self.worker_post("heartbeat", claim).status_code, 409)
+            if attempt < MAX_ATTEMPTS:
+                replacement = self.worker_post("claim").json
+                self.assertEqual(replacement["job_id"], job["job_id"])
+                self.assertTrue(replacement["lease_token"] != claim["lease_token"], "Lease token was reused.")
+                self.assertEqual(self.complete(claim).status_code, 409)
+                claim = replacement
+        result = self.owner.get(job["status_url"]).json
+        self.assertEqual((result["status"], result["attempts"]), ("failed", MAX_ATTEMPTS))
+        self.assertEqual(self.worker_post("claim").status_code, 204)
+        self.assertEqual(self.complete(claim).status_code, 409)
+
+    def test_owner_access_and_idempotent_artifact_completion(self):
+        anonymous = self.app.test_client()
+        anonymous.get("/generate")
+        self.assertEqual(self.user_post(anonymous, "/generate_model", {"prompt": "synthetic"}).status_code, 401)
+        self.assertEqual(self.owner.post("/generate_model", json={"prompt": "synthetic"}).status_code, 403)
+        self.assertEqual(self.user_post(self.owner, "/generate_model", {"prompt": "\u0000"}).status_code, 400)
+        self.assertEqual(self.user_post(self.owner, "/worker/claim", {}).status_code, 401)
+        job = self.submit()
+        other = self.sign_in("demo-other")
+        self.assertEqual(anonymous.get(job["status_url"]).status_code, 401)
+        self.assertEqual(other.get(job["status_url"]).status_code, 404)
+        claim = self.worker_post("claim").json
+        name = filename(UUID(job["job_id"]))
+        with self.app.app_context():
+            namespace = db.session.get(ArtifactNamespace, 1).token
+            owner_id = User.query.filter_by(username="demo-owner").one().id
+        directory = self.app.config["ARTIFACT_ROOT"] / namespace / str(owner_id)
+        directory.mkdir(parents=True)
+        (directory / name).write_bytes(b"synthetic orphan")
+        self.assertEqual(self.owner.get(f"/models/{name}").status_code, 404)
+        self.assertEqual(self.owner.get("/user_models").json["models"], [])
+        self.assertEqual(self.complete(claim).status_code, 204)
+        self.assertEqual(self.complete(claim, OBJ + b"# ignored retry\n").status_code, 204)
+        self.assertEqual(self.complete({**claim, "lease_token": str(UUID(int=0))}).status_code, 409)
+        with self.app.app_context():
+            db.engine.dispose()
+        result = self.owner.get(job["status_url"]).json
+        self.assertEqual(result["status"], "succeeded")
+        for url, anonymous_status in (
+            (result["model_url"], 401),
+            (result["download_url"], 401),
+            (f"/view_model?filename={name}", 302),
+        ):
+            self.assertEqual(anonymous.get(url).status_code, anonymous_status)
+            self.assertEqual(other.get(url).status_code, 404)
+        with self.owner.get(result["model_url"]) as artifact:
+            self.assertEqual(artifact.status_code, 200)
+            self.assertEqual(artifact.data, OBJ)
+            self.assertEqual(artifact.headers["Cache-Control"], "no-store")
+        self.assertEqual(self.owner.get(f"/static/models/{name}").status_code, 404)
+        self.assertEqual(self.user_post(other, f"/api/convert/{name}", {"format": "stl"}).status_code, 404)
+        self.assertEqual(self.user_post(self.owner, f"/api/convert/{name}", {"format": "stl"}).status_code, 200)
+
+    def test_worker_failure_requeues_and_eventually_fails(self):
+        job = self.submit()
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            lease = self.worker_post("claim").json
+            self.assertEqual(lease["attempt"], attempt)
+            self.assertEqual(self.worker_post("fail", lease).status_code, 204)
+            self.assertEqual(self.worker_post("fail", lease).status_code, 409)
+            expected = "failed" if attempt == MAX_ATTEMPTS else "queued"
+            self.assertEqual(self.owner.get(job["status_url"]).json["status"], expected)
+
+    def test_completion_accepts_obj_at_observed_shape_e_size(self):
+        job = self.submit()
+        claim = self.worker_post("claim").json
+        comment = b"#" + b" " * 1022 + b"\n"
+        full_lines, tail = divmod(16_991_645 - len(OBJ) - 1, len(comment))
+        content = OBJ + comment * full_lines + comment[:tail] + b"\n"
+
+        self.assertEqual(self.complete(claim, b" " * (MAX_OBJ_BYTES + 1)).status_code, 413)
+        self.assertEqual(self.complete(claim, content).status_code, 204)
+        result = self.owner.get(job["status_url"]).json
+        self.assertEqual((result["status"], result["attempts"]), ("succeeded", 1))
+        with self.owner.get(result["model_url"]) as artifact:
+            self.assertEqual(artifact.status_code, 200)
+            self.assertTrue(artifact.data == content, "Stored OBJ differs from the upload.")

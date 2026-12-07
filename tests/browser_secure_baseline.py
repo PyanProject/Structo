@@ -91,14 +91,14 @@ class BrowserSecureBaselineTests(unittest.TestCase):
         self.page.locator('button[data-action="account-language-en"]').click()
         expect(self.page.locator(".account-title")).to_have_text("My Account")
 
-    def test_generator_shows_unavailable_message_and_stops_progress(self):
+    def test_generator_requires_sign_in_and_stops_progress(self):
         self.page.goto(self.origin + "/generate")
         self.page.locator("#search-input").fill("synthetic blue cube")
         button = self.page.locator("#generate-button")
         with self.page.expect_response(lambda response: response.url == self.origin + "/generate_model") as result:
             button.click()
         response = result.value
-        self.assertEqual(response.status, 503)
+        self.assertEqual(response.status, 401)
         message = response.json()["message"]
         self.assertTrue(message)
         error = self.page.locator("#error-message")

@@ -2,11 +2,7 @@
 let scene, camera, renderer, controls, loadedModel;
 let isModelLoaded = false;
 let generationInProgress = false;
-let modelPollingInterval = null; // Для периодических проверок статуса модели
-let progressInterval = null; // Для анимации прогресс-бара
-let lastGeneratedModelUrl = null; // Хранит URL последней сгенерированной модели
 let lastGeneratedPrompt = '';
-let lastDownloadUrl = null; // Хранит URL для скачивания последней модели
 
 // Идеи для промптов
 globallang = "";
@@ -42,9 +38,7 @@ document.addEventListener('DOMContentLoaded', function() {
     // Добавляем обработчики событий
     setupEventListeners();
     
-    // Проверяем доступность локального сервера генерации
-    checkLocalServerAvailability();
-    
+
     // Проверяем наличие предыдущей генерации
     checkForPreviousGeneration();
     
@@ -254,455 +248,84 @@ function setupEventListeners() {
     }
 }
 
-// Имитация прогресса генерации модели
-function startProgressSimulation(autoComplete = true) {
-    console.log('Запуск имитации прогресса генерации');
-    
-    // Показываем контейнер с прогрессом
-    const progressContainer = document.getElementById('progress-container');
-    const progressBar = document.getElementById('progress-bar');
-    const progressText = document.getElementById('progress-text');
-    
-    progressContainer.style.display = 'block';
-    progressBar.style.width = '5%'; // Начальный прогресс
-    progressText.textContent = 'Отправка запроса...';
-    
-    // Если уже есть интервал, очищаем его
-    if (progressInterval) {
-        clearInterval(progressInterval);
-    }
-    
-    let progress = 5;
-    
-    // Запускаем интервал для обновления прогресса
-    progressInterval = setInterval(() => {
-        // Обновляем текст в зависимости от стадии
-        if (progress < 20) {
-            progressText.textContent = 'Отправка запроса...';
-        } else if (progress < 40) {
-            progressText.textContent = 'Загрузка моделей...';
-        } else if (progress < 60) {
-            progressText.textContent = 'Обработка промпта...';
-        } else if (progress < 80) {
-            progressText.textContent = 'Генерация модели...';
-        } else if (progress < 95) {
-            progressText.textContent = 'Обработка результатов...';
-        } else {
-            progressText.textContent = 'Подготовка к отображению...';
-        }
-        
-        // Если включено автоматическое завершение
-        if (autoComplete) {
-            progress += Math.random() * 3 + 1; // Случайное увеличение
-            
-            // Ограничиваем прогресс до 99% при автозавершении
-            if (progress > 99) {
-                progress = 99;
-            }
-        } else {
-            // Для бесконечного прогресса используем циклическую анимацию
-            progress += 0.5;
-            if (progress >= 90) {
-                progress = 60; // Сбрасываем назад для циклической анимации
-            }
-        }
-        
-        // Обновляем ширину прогресс-бара
-        progressBar.style.width = progress + '%';
-    }, 200);
-}
-
-// Остановка имитации прогресса
-function stopProgressSimulation(success) {
-    console.log('Остановка имитации прогресса, успех:', success);
-    
-    // Если имитация не запущена, ничего не делаем
-    if (!progressInterval) return;
-    
-    const progressBar = document.getElementById('progress-bar');
-    const progressText = document.getElementById('progress-text');
-    const progressContainer = document.getElementById('progress-container');
-    
-    // Завершаем прогресс успешно или с ошибкой
-    if (success) {
-        progressBar.style.width = '100%';
-        progressText.textContent = 'Готово!';
-        
-        // Через 1 секунду скрываем прогресс
-        setTimeout(() => {
-            progressContainer.style.display = 'none';
-        }, 1000);
-    } else {
-        progressBar.style.backgroundColor = '#ff5768'; // Красный цвет для ошибки
-        progressText.textContent = 'Ошибка генерации!';
-        
-        // Скрываем прогресс сразу после отображения ошибки
-        progressContainer.style.display = 'none';
-    }
-    
-    // Очищаем интервал
-    clearInterval(progressInterval);
-    progressInterval = null;
-}
-
-// Функция для проверки и восстановления предыдущей генерации
 function checkForPreviousGeneration() {
+    const job = sessionStorage.getItem('generationStatusUrl');
+    if (job && /^\/generation_progress\/[0-9a-f-]{36}$/.test(job)) {
+        generateModel('', job);
+        return;
+    }
     const model = localModelUrl(localStorage.getItem('lastModelUrl'));
     if (model) loadModelWithRetry(model.pathname);
 }
 
-// Функция для обновления прогресс-бара
-function updateProgressBar(phase, message) {
-    const progressContainer = document.getElementById('progress-container');
-    const progressText = document.getElementById('progress-text');
-    
-    // Показываем контейнер с прогрессом
-    progressContainer.style.display = 'block';
-    
-    // Обновляем сообщение в зависимости от фазы
-    if (message) {
-        progressText.textContent = message;
-    } else if (phase) {
-        switch(phase) {
-            case 'loading':
-                progressText.textContent = 'Загрузка моделей...';
-                break;
-            case 'generating':
-                progressText.textContent = 'Генерация 3D объекта...';
-                break;
-            case 'finalizing':
-                progressText.textContent = 'Финальная обработка...';
-                break;
-            case 'completed':
-                progressText.textContent = 'Готово!';
-                // Скрываем прогресс-контейнер через 2 секунды после завершения
-                setTimeout(() => {
-                    progressContainer.style.display = 'none';
-                }, 2000);
-                break;
-        }
-    }
-}
-
-// Функция для отображения состояния генерации
-function displayGenerationPhase(phase) {
-    // Получаем информационный элемент
-    const infoElement = document.getElementById('info-message');
-    if (!infoElement) return;
-    
-    // Определяем содержимое в зависимости от фазы
-    let title, message;
-    
-    switch(phase) {
-        case 'loading_models':
-            title = 'Загрузка моделей на локальном ПК';
-            message = 'Подготовка к созданию 3D модели. Загружаются ML модели на локальном компьютере.';
-            updateProgressBar('loading', 'Загрузка моделей на локальном ПК...');
-            break;
-            
-        case 'generating_3d':
-            title = 'Генерация 3D объекта';
-            message = 'Создание трехмерной модели на основе текстового описания. Процесс может занять 10-20 минут.';
-            updateProgressBar('generating', 'Создание 3D объекта...');
-            break;
-            
-        case 'finalizing':
-            title = 'Финальная обработка модели';
-            message = 'Оптимизация и подготовка 3D модели к экспорту. Это займет еще несколько минут.';
-            updateProgressBar('finalizing', 'Финальная обработка...');
-            break;
-            
-        case 'completed':
-            title = 'Модель успешно сгенерирована!';
-            message = 'Модель готова и загружена в браузер.';
-            updateProgressBar('completed', 'Готово!');
-            break;
-            
-        default:
-            title = 'Обработка запроса';
-            message = 'Пожалуйста, подождите. Выполняется обработка запроса.';
-            updateProgressBar(null, 'Инициализация...');
-    }
-    
-    // Сохраняем текущую фазу в localStorage
-    localStorage.setItem('generationPhase', phase);
-    
-    // Обновляем информационное сообщение
-    infoElement.innerHTML = `
-        <strong style="font-size: 18px; color: #6B5CE7;">${title}</strong><br>
-        <span style="font-size: 16px;">${message}</span><br>
-        <div style="margin-top: 10px; font-weight: bold;">
-            ${phase !== 'completed' ? 'Используйте кнопку обновления, когда генерация завершится.' : 'Генерация успешно завершена!'}
-        </div>
-    `;
-    infoElement.style.display = 'block';
-    
-    // Если фаза завершена, скроем сообщение через 5 секунд
-    if (phase === 'completed') {
-        setTimeout(() => {
-            infoElement.style.display = 'none';
-        }, 5000);
-    }
-}
-
-// Функция для генерации модели
-async function generateModel(prompt) {
-
-    
-    // Объявляем переменную subscription в начале функции
-    let subscription = 1; // Значение по умолчанию
-    
-    // Проверяем подписку пользователя
-    try {
-        const response = await fetch('/check_subscription');
-        const data = await response.json();
-        console.log('Ответ сервера о подписке:', data); // Отладочный вывод
-        subscription = data.subscription || 1; // Используем subscription_level или значение по умолчанию
-        console.log('Установленный уровень подписки:', subscription);
-    } catch (error) {
-        console.error('Ошибка при проверке подписки:', error);
+async function generateModel(prompt, statusUrl = null) {
+    if (generationInProgress) return;
+    const message = (ru, en) => globallang === 'en' ? en : ru;
+    if (!statusUrl && !prompt.trim()) {
+        showError(message('Введите описание модели.', 'Enter a model prompt.'));
         return;
     }
 
-    
-    // Если поле ввода пустое, показываем ошибку
-    if (!prompt || prompt.trim() === '') {
-        console.log('Ошибка: пустой промпт');
-        showError('Пожалуйста, введите промпт для генерации модели');
-        return;
-    }
-
-    // Переводим промпт на английский
-    try {
-
-        const translatedPrompt = await translateToEnglish(prompt);
-
-        prompt = translatedPrompt; // Используем переведенный промпт
-    } catch (error) {
-        console.error('Ошибка при переводе промпта:', error);
-        showError('Ошибка при переводе промпта. Попробуйте использовать английский язык.');
-        return;
-    }
-    
-    // Очищаем предыдущие сообщения об ошибках и скрываем кнопку скачивания
-    const errorMessage = document.getElementById('error-message');
-    const downloadButton = document.getElementById('download-button');
-    
-    errorMessage.style.display = 'none';
-    downloadButton.style.display = 'none';
-    
-    // Удаляем текущую модель, если она есть
+    generationInProgress = true;
+    const button = document.getElementById('generate-button');
+    const progress = document.getElementById('progress-container');
+    const text = document.getElementById('progress-text');
+    button.disabled = true;
+    document.getElementById('error-message').style.display = 'none';
+    document.getElementById('download-button').style.display = 'none';
     removeLoadedModel();
-    
-    // Показываем прогресс-бар и начинаем анимацию
-    const progressContainer = document.getElementById('progress-container');
-    const progressText = document.getElementById('progress-text');
-    progressContainer.style.display = 'block';
-    progressText.textContent = 'Отправка запроса...';
-    
-    // Отключаем кнопку генерации на время запроса
-    const generateButton = document.getElementById('generate-button');
-    generateButton.disabled = true;
-    generateButton.style.opacity = '0.5';
-    
-    return structoPost('/generate_model', {
-        body: JSON.stringify({ prompt: prompt, subscription: subscription })
-    })
-    .then(async response => {
-        const data = await response.json();
-        if (!response.ok) {
-            throw new Error(data.message || data.error || 'Не удалось отправить запрос на генерацию.');
-        }
-        return data;
-    })
-    .then(data => {
-        console.log('Успешная генерация:', data);
-        
-        // Имя файла соответствует закрытому маршруту модели.
-        if (!data.model_url && !data.obj_url && data.filename) {
-            // Создаем model_url из filename
-            data.model_url = `/models/${encodeURIComponent(data.filename)}`;
-            console.log('Создан model_url из filename:', data.model_url);
-        }
-        
-        // Добавляем рефреш кнопку в результат
-        addRefreshButton(data.model_url || data.obj_url, true);
-        
-        // Сохраняем URL для скачивания
-        if (data.download_url) {
-            localStorage.setItem('lastDownloadUrl', data.download_url);
-        } else if (data.model_url || data.obj_url) {
-            // Если нет download_url, создаем его из model_url или obj_url
-            let downloadUrl = data.model_url || data.obj_url;
-            // Добавляем параметр download=true для указания серверу, что это скачивание
-            downloadUrl = downloadUrl.includes('?') ? 
-                `${downloadUrl}&download=true` : 
-                `${downloadUrl}?download=true`;
-            localStorage.setItem('lastDownloadUrl', downloadUrl);
-        }
-        
-        // Сохраняем промпт для возможного восстановления
-        lastGeneratedPrompt = prompt;
-        
-        // Сохраняем время начала генерации
-        localStorage.setItem('generationStartTime', new Date().getTime());
-        
-        // Начинаем сразу пытаться загрузить модель
-        const modelUrl = data.model_url || data.obj_url;
-        if (!modelUrl) {
-            console.error('Ошибка: Нет URL модели в ответе сервера', data);
-            showError('Ошибка: Сервер не вернул URL модели. Проверьте логи сервера.');
-            return;
-        }
-        
-        console.log('Загрузка модели по URL:', modelUrl);
-        loadModelWithRetry(modelUrl);
-        
-        // Запускаем мониторинг статуса генерации
-        startModelMonitoring(modelUrl);
-        
-        // Сразу проверяем статус генерации, чтобы скрыть сообщение об ошибке
-        setTimeout(() => {
-            checkGenerationProgress();
-        }, 1000);
-    })
-    .catch(error => {
-        stopProgressSimulation(false);
-        progressContainer.style.display = 'none';
-        progressText.textContent = '';
-        showError(error.message);
-    })
-    .finally(() => {
-        generateButton.disabled = false;
-        generateButton.style.opacity = '1';
-    });
-}
+    progress.style.display = 'block';
+    text.textContent = message('Отправка запроса…', 'Submitting job…');
 
-// Функция для мониторинга прогресса генерации модели
-function startModelMonitoring(modelUrl) {
-    const url = localModelUrl(modelUrl);
-    if (!url) return;
-    modelUrl = url.pathname + url.search;
-    // Сохраняем URL модели в localStorage для возможности восстановления при обновлении страницы
-    localStorage.setItem('lastModelUrl', modelUrl);
-    
-    // URL для проверки прогресса через API сервера
-    const progressCheckUrl = "/generation_progress";
-    localStorage.setItem('progressCheckUrl', progressCheckUrl);
-    
-    // Останавливаем предыдущий мониторинг, если он был
-    const prevIntervalId = parseInt(localStorage.getItem('monitoringIntervalId'));
-    if (prevIntervalId) {
-        clearInterval(prevIntervalId);
-        localStorage.removeItem('monitoringIntervalId');
-    }
-    
-    console.log('Запуск мониторинга генерации модели, проверка URL:', progressCheckUrl);
-    
-    // Проверяем состояние каждую секунду
-    const intervalId = setInterval(() => {
-        // Проверяем статус генерации через API
-        checkGenerationProgress();
-        
-        // Также проверяем размер файла модели
-        fetch(modelUrl + '?nocache=' + new Date().getTime(), { method: 'HEAD' })
-            .then(response => {
-                if (response.ok) {
-                    const fileSize = parseInt(response.headers.get('Content-Length') || '0');
-                    console.log('Текущий размер файла:', fileSize, 'байт');
-                    
-                    // Если файл достаточно большой (больше 100KB), считаем что генерация завершена
-                    if (fileSize > 100000) {
-                        console.log('Файл достаточного размера, загружаем модель');
-                        // Принудительно скрываем прогресс-контейнер
-                        const progressContainer = document.getElementById('progress-container');
-                        if (progressContainer) {
-                            progressContainer.style.display = 'none';
-                        }
-                        
-                        // Загружаем модель
-                        loadModelWithRetry(modelUrl + '?t=' + new Date().getTime());
-                        
-                        // Останавливаем мониторинг
-                        clearInterval(intervalId);
-                        localStorage.removeItem('monitoringIntervalId');
-                    }
-                }
-            })
-            .catch(error => console.error('Ошибка проверки файла:', error));
-    }, 1000); // Интервал в 1 секунду
-    
-    // Сохраняем ID интервала для возможности остановки
-    localStorage.setItem('monitoringIntervalId', intervalId);
-    
-    // Через 15 минут останавливаем мониторинг в любом случае
-    setTimeout(() => {
-        clearInterval(intervalId);
-        localStorage.removeItem('monitoringIntervalId');
-    }, 15 * 60 * 1000);
-}
+    try {
+        if (!statusUrl) {
+            prompt = await translateToEnglish(prompt);
+            const response = await structoPost('/generate_model', { body: JSON.stringify({ prompt }) });
+            const job = await response.json();
+            if (!response.ok) throw new Error(job.message);
+            statusUrl = job.status_url;
+            sessionStorage.setItem('generationStatusUrl', statusUrl);
+        }
 
-// Изменяем функцию checkGenerationProgress для работы через прокси
-function checkGenerationProgress() {
-    // Получаем URL для проверки прогресса из localStorage
-    const progressCheckUrl = "/generation_progress";
-    
-    fetch(progressCheckUrl)
-        .then(response => response.json())
-        .then(data => {
-            console.log('Статус генерации:', data);
-            
-            const progressText = document.getElementById('progress-text');
-            const progressContainer = document.getElementById('progress-container');
-            
-            // Если получен статус завершения
-            if (data && data.status === 'completed') {
-                console.log('Получен статус завершения генерации');
-                
-                // Устанавливаем флаг для обнаружения перезагрузки страницы
-                localStorage.setItem('generationCompleted', 'true');
-                
-                // Обновляем текст, показываем что страница сейчас обновится
-                if (progressText) {
-                    progressText.textContent = 'Генерация завершена! Загрузка модели...';
-                }
-                
-                // Принудительное обновление страницы через 1.5 секунды
-                console.log('Автоматическое обновление страницы через 1.5 секунды...');
-                setTimeout(() => {
-                    window.location.reload();
-                }, 1500);
-                
-                // Останавливаем мониторинг
-                const intervalId = parseInt(localStorage.getItem('monitoringIntervalId'));
-                if (intervalId) {
-                    clearInterval(intervalId);
-                    localStorage.removeItem('monitoringIntervalId');
-                }
-            } else if (data && data.status === 'error') {
-                // Обработка ошибки
-                console.error('Ошибка генерации:', data.message);
-                showError(data.message || 'Ошибка при генерации модели');
-                
-                // Останавливаем мониторинг
-                const intervalId = parseInt(localStorage.getItem('monitoringIntervalId'));
-                if (intervalId) {
-                    clearInterval(intervalId);
-                    localStorage.removeItem('monitoringIntervalId');
-                }
-            } else if (data && data.status === 'generating') {
-                // Обновляем сообщение о прогрессе
-                if (progressText && data.message) {
-                    progressText.textContent = data.message;
-                }
+        while (true) {
+            const response = await fetch(statusUrl);
+            if (response.status === 401) {
+                throw new Error(message('Войдите, чтобы продолжить просмотр задачи.', 'Sign in to resume tracking the job.'));
             }
-        })
-        .catch(error => {
-            console.error('Ошибка при проверке статуса генерации:', error);
-        });
+            if (response.status === 404) {
+                sessionStorage.removeItem('generationStatusUrl');
+                throw new Error(message('Задача не найдена.', 'Job not found.'));
+            }
+            if (!response.ok) throw new Error();
+            const job = await response.json();
+
+            if (job.status === 'succeeded') {
+                sessionStorage.removeItem('generationStatusUrl');
+                lastGeneratedPrompt = job.prompt;
+                localStorage.setItem('lastModelUrl', job.model_url);
+                addRefreshButton(job.model_url, true);
+                loadModelWithRetry(job.model_url);
+                return;
+            }
+            if (job.status === 'failed') {
+                sessionStorage.removeItem('generationStatusUrl');
+                throw new Error(message('Не удалось создать модель.', 'Generation failed.'));
+            }
+            text.textContent = job.status === 'running'
+                ? message('Создание модели…', 'Generating model…')
+                : message('Ожидание в очереди…', 'Waiting in queue…');
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+    } catch (error) {
+        showError(error.message || message('Не удалось получить состояние задачи.', 'Could not retrieve job status.'));
+    } finally {
+        generationInProgress = false;
+        progress.style.display = 'none';
+        text.textContent = '';
+        button.disabled = false;
+    }
 }
 
-// Функция для надежной загрузки модели с повторными попытками
 function localModelUrl(value) {
     try {
         const url = new URL(value, window.location.origin);
@@ -828,12 +451,6 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                     downloadBtn.style.display = 'flex';
                 }
                 
-                // Останавливаем мониторинг
-                const intervalId = parseInt(localStorage.getItem('monitoringIntervalId'));
-                if (intervalId) {
-                    clearInterval(intervalId);
-                    localStorage.removeItem('monitoringIntervalId');
-                }
             },
             // Обработчик прогресса
             (xhr) => {
@@ -850,26 +467,7 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 } else {
                     console.error('Превышено число попыток загрузки модели');
                     
-                    // Получаем URL для проверки прогресса из localStorage
-                    const progressCheckUrl = "/generation_progress";
-                    
-                    fetch(progressCheckUrl, {
-                        headers: {
-                            'Accept': 'application/json',
-                            'Origin': window.location.origin
-                        }
-                    })
-                        .then(response => response.json())
-                        .then(data => {
-                            if (data && data.status && data.status !== 'error' && data.status !== 'idle') {
-                                console.log('Генерация идет, не показываем ошибку');
-                            } else {
-                                showError('Не удалось загрузить модель');
-                            }
-                        })
-                        .catch(() => {
-                            showError('Не удалось загрузить модель');
-                        });
+                    showError('Не удалось загрузить модель');
                 }
             }
         );
@@ -1425,25 +1023,6 @@ function setLanguage(lang, persist = true) {
         }
     })
     .catch(error => console.error('Ошибка при смене языка или проверке авторизации:', error));
-}
-
-// Функция для очистки данных о генерации
-function clearGenerationData() {
-    lastGeneratedPrompt = '';
-    localStorage.removeItem('lastModelUrl');
-    localStorage.removeItem('lastDownloadUrl');
-    localStorage.removeItem('generationStartTime');
-    localStorage.removeItem('generationPhase');
-    lastGeneratedModelUrl = null;
-    lastDownloadUrl = null;
-}
-
-// Функция для проверки доступности локального сервера генерации
-function checkLocalServerAvailability() {
-    fetch('/check_generator_status')
-        .then(response => response.json())
-        .then(data => localStorage.setItem('gpuAvailable', Boolean(data.gpu_available)))
-        .catch(() => localStorage.setItem('gpuAvailable', false));
 }
 
 // Функция для открытия модального окна восстановления пароля
