@@ -55,6 +55,9 @@
                 <a href="{{ url_for('index') }}" class="logo-text">Structo</a>
             </div>
             <div class="header-right">
+                {% if g.user.role == 'admin' %}
+                    <a href="{{ url_for('crm.users') }}" class="btn-link">CRM</a>
+                {% endif %}
                 <div class="lang-selector">
                     <button class="lang-btn" data-action="account-language-ru">RU</button>
                     <button class="lang-btn" data-action="account-language-en">EN</button>

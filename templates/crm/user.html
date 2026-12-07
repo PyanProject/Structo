@@ -1,0 +1,73 @@
+{% extends 'crm/base.html' %}
+{% from 'crm/forms.html' import csrf, timestamp with context %}
+{% block title %}{{ user.username }}{% endblock %}
+{% block content %}
+    <h1>{{ user.username }}</h1>
+    <dl>
+        <dt>User ID</dt><dd>{{ user.id }}</dd>
+        <dt>Display name</dt><dd>{{ user.display_name or '—' }}</dd>
+        <dt>Email</dt><dd>{{ user.email }}</dd>
+        <dt>Role</dt><dd>{{ user.role }}</dd>
+    </dl>
+
+    <section>
+        <h2>Tariff</h2>
+        <form method="post" action="{{ url_for('crm.assign_tariff', user_id=user.id) }}">
+            {{ csrf() }}
+            <label for="tariff">Customer tariff</label>
+            <select id="tariff" name="tariff" required>
+                {% for tariff in tariffs %}
+                    <option value="{{ tariff.code }}"{% if tariff.id == user.subscription %} selected{% endif %}>{{ tariff.code }}</option>
+                {% endfor %}
+            </select>
+            <button type="submit">Assign tariff</button>
+        </form>
+    </section>
+
+    <section>
+        <h2>Customer notes</h2>
+        <form method="post" enctype="multipart/form-data" action="{{ url_for('crm.add_note', user_id=user.id) }}">
+            {{ csrf() }}
+            <label for="note">New note</label>
+            <textarea id="note" name="body" maxlength="2000" rows="3" required></textarea>
+            <button type="submit">Add note</button>
+        </form>
+        {% for note in notes %}
+            <article>
+                <small>{{ timestamp(note.created_at) }} · Admin #{{ note.author_id }}</small>
+                <p class="multiline">{{ note.body }}</p>
+            </article>
+        {% else %}
+            <p>No customer notes.</p>
+        {% endfor %}
+    </section>
+
+    <section>
+        <h2>Support tickets</h2>
+        <form method="post" enctype="multipart/form-data" action="{{ url_for('crm.open_ticket', user_id=user.id) }}">
+            {{ csrf() }}
+            <label for="subject">Subject</label>
+            <input id="subject" name="subject" maxlength="150" required>
+            <label for="description">Description</label>
+            <textarea id="description" name="body" maxlength="2000" rows="3" required></textarea>
+            <button type="submit">Open ticket</button>
+        </form>
+        {% for ticket in tickets %}
+            <article>
+                <h3>#{{ ticket.id }} {{ ticket.subject }}</h3>
+                <small>{{ ticket.status | capitalize }} · {{ timestamp(ticket.created_at) }} · Admin #{{ ticket.author_id }}</small>
+                <p class="multiline">{{ ticket.body }}</p>
+                <form method="post" action="{{ url_for('crm.change_ticket_status', user_id=user.id, ticket_id=ticket.id) }}">
+                    {{ csrf() }}
+                    {% if ticket.status == 'open' %}
+                        <button name="status" value="closed" type="submit">Close ticket</button>
+                    {% else %}
+                        <button name="status" value="open" type="submit">Reopen ticket</button>
+                    {% endif %}
+                </form>
+            </article>
+        {% else %}
+            <p>No support tickets.</p>
+        {% endfor %}
+    </section>
+{% endblock %}

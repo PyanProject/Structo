@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}{% endblock %} · Structo CRM</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/crm.css') }}">
+</head>
+<body>
+    <header>
+        <nav aria-label="CRM">
+            <a href="{{ url_for('crm.users') }}"><strong>Structo CRM</strong></a>
+            <a href="{{ url_for('crm.users') }}">Users</a>
+            <a href="{{ url_for('crm.jobs') }}">Generation jobs</a>
+            <a href="{{ url_for('account') }}">Account</a>
+        </nav>
+    </header>
+    <main>
+        {% block content %}{% endblock %}
+    </main>
+</body>
+</html>

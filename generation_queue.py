@@ -10,6 +10,8 @@ from structo_db import GenerationJob as Job, db
 LEASE = timedelta(seconds=60)
 MAX_ATTEMPTS = 3
 CLAIM_LOCK = 0x53545203
+LEASE_EXPIRED = "lease_expired"
+WORKER_FAILED = "worker_failed"
 
 
 def expire_leases(*scope):
@@ -19,6 +21,7 @@ def expire_leases(*scope):
         .values(
             state=case((Job.attempts >= MAX_ATTEMPTS, "failed"), else_="queued"),
             lease_token=None, lease_expires_at=None,
+            last_error=LEASE_EXPIRED, last_error_at=func.clock_timestamp(),
         )
     ).rowcount
 
@@ -57,10 +60,12 @@ def live(job, now):
     return job is not None and job.state == "running" and job.lease_expires_at > now
 
 
-def retry_or_fail(job):
+def retry_or_fail(job, now):
     job.state = "failed" if job.attempts == MAX_ATTEMPTS else "queued"
     job.lease_token = None
     job.lease_expires_at = None
+    job.last_error = WORKER_FAILED
+    job.last_error_at = now
 
 
 def filename(job_id):

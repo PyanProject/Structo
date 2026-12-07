@@ -1,0 +1,27 @@
+{% extends 'crm/base.html' %}
+{% from 'crm/forms.html' import csrf, timestamp with context %}
+{% block title %}Generation job{% endblock %}
+{% block content %}
+    <h1>Generation job</h1>
+    <dl>
+        <dt>Job ID</dt><dd>{{ job.id }}</dd>
+        <dt>Owner</dt><dd><a href="{{ url_for('crm.user_detail', user_id=job.owner_id) }}">User #{{ job.owner_id }}</a></dd>
+        <dt>Status</dt><dd>{{ status | capitalize }}</dd>
+        <dt>Attempts</dt><dd>{{ job.attempts }} of {{ max_attempts }}</dd>
+        <dt>Created</dt><dd>{{ timestamp(job.created_at) }}</dd>
+        <dt>Prompt</dt><dd class="multiline">{{ job.prompt }}</dd>
+        <dt>Last error</dt>
+        <dd>
+            {% if error %}{{ error }} {{ timestamp(error_at) }}
+            {% elif status == 'failed' %}No error details were recorded.
+            {% else %}None recorded.
+            {% endif %}
+        </dd>
+    </dl>
+    {% if status == 'failed' %}
+        <form method="post" action="{{ url_for('crm.retry_job', job_id=job.id) }}">
+            {{ csrf() }}
+            <button type="submit">Retry job</button>
+        </form>
+    {% endif %}
+{% endblock %}

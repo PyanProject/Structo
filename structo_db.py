@@ -65,7 +65,32 @@ class AuditEvent(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="SET NULL"))
     action = db.Column(db.String(50), nullable=False)
+    target_type = db.Column(db.String(30))
+    target_id = db.Column(db.String(36))
+    details = db.Column(db.JSON)
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
+
+
+class CustomerNote(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    author_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    body = db.Column(db.String(2000), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
+
+
+class SupportTicket(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    customer_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    author_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    subject = db.Column(db.String(150), nullable=False)
+    body = db.Column(db.String(2000), nullable=False)
+    status = db.Column(db.String(6), nullable=False, server_default="open")
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
+
+    __table_args__ = (
+        db.CheckConstraint("status IN ('open', 'closed')", name="support_ticket_status"),
+    )
 
 
 class DownloadedFile(db.Model):
@@ -89,6 +114,8 @@ class GenerationJob(db.Model):
     attempts = db.Column(db.SmallInteger, nullable=False, server_default="0")
     lease_token = db.Column(db.Uuid)
     lease_expires_at = db.Column(db.DateTime(timezone=True))
+    last_error = db.Column(db.String(20))
+    last_error_at = db.Column(db.DateTime(timezone=True))
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
 
     __table_args__ = (

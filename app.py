@@ -24,6 +24,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.serving import WSGIRequestHandler
 
 import generation_queue as queue
+from crm import crm
 from generation_artifacts import MAX_OBJ_BYTES, validate_obj
 from model_converter import ModelConverter
 from structo_db import ArtifactNamespace, AuditEvent, DownloadedFile, GenerationJob, User, db, postgres_url
@@ -53,6 +54,7 @@ if app.config["WORKER_TOKEN"] and not re.fullmatch(r"[a-f0-9]{64}", app.config["
     raise RuntimeError("STRUCTO_WORKER_TOKEN must be 64 lowercase hexadecimal characters.")
 
 db.init_app(app)
+app.register_blueprint(crm)
 AUTH_LIMIT = 5
 AUTH_WINDOW_SECONDS = 60
 auth_attempts = defaultdict(deque)
@@ -65,7 +67,7 @@ JOB_ARTIFACT = re.compile(r"job-([a-f0-9]{32})\.obj", re.IGNORECASE | re.ASCII)
 WORKER_ENDPOINTS = {"worker_claim", "worker_heartbeat", "worker_fail", "worker_complete"}
 CONVERTED_EXTENSIONS = {item["extension"] for item in ModelConverter.SUPPORTED_FORMATS.values()}
 PUBLIC_ASSETS = {
-    "account.js", "scripts.js", "styles.css", "subscriptions.js", "subscriptions.css",
+    "account.js", "scripts.js", "styles.css", "subscriptions.js", "subscriptions.css", "css/crm.css",
     "css/generator.css", "css/prompt_guide.css", "js/CustomOBJLoader.js", "js/prompt_guide.js", "js/structo.js",
     "pictures/mfavicon.ico", "vendor/three.min.js", "vendor/OrbitControls.js", "vendor/OBJLoader.js",
     "pictures/model-preview.svg", "pictures/demo-preview.svg",
@@ -165,8 +167,10 @@ def protect_request():
 
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         expected = session.get("csrf_token")
-        supplied = request.headers.get("X-CSRF-Token", "")
-        if not (expected and supplied.isascii() and hmac.compare_digest(expected, supplied)):
+        supplied = request.headers.get("X-CSRF-Token")
+        if supplied is None and request.blueprint == crm.name:
+            supplied = request.form.get("csrf_token")
+        if not (expected and supplied and supplied.isascii() and hmac.compare_digest(expected, supplied)):
             abort(403, description="Недействительный CSRF-токен")
 
     g.user = None
@@ -179,6 +183,9 @@ def protect_request():
             g.user = user
         else:
             reset_session_cookie()
+
+    if request.blueprint == crm.name:
+        require_admin()
 
 
 @app.context_processor
@@ -485,8 +492,9 @@ def worker_heartbeat(job_id):
 @app.post("/worker/jobs/<uuid:job_id>/fail")
 def worker_fail(job_id):
     job = worker_attempt(job_id)
-    require_live_attempt(job, queue.database_time())
-    queue.retry_or_fail(job)
+    now = queue.database_time()
+    require_live_attempt(job, now)
+    queue.retry_or_fail(job, now)
     db.session.commit()
     return "", 204
 

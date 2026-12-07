@@ -1,0 +1,17 @@
+{% macro csrf() %}
+    <input type="hidden" name="csrf_token" value="{{ session['csrf_token'] }}">
+{% endmacro %}
+
+{% macro pagination(page, endpoint) %}
+    {% if page.pages > 1 %}
+    <nav aria-label="Pages">
+        {% if page.has_prev %}<a href="{{ url_for(endpoint, page=page.prev_num) }}">Previous</a>{% endif %}
+        <span>Page {{ page.page }} of {{ page.pages }}</span>
+        {% if page.has_next %}<a href="{{ url_for(endpoint, page=page.next_num) }}">Next</a>{% endif %}
+    </nav>
+    {% endif %}
+{% endmacro %}
+
+{% macro timestamp(value) %}
+    <time datetime="{{ value.isoformat() }}">{{ value.strftime('%Y-%m-%d %H:%M:%S %Z') }}</time>
+{% endmacro %}

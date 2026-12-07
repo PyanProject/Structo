@@ -1,0 +1,23 @@
+{% extends 'crm/base.html' %}
+{% from 'crm/forms.html' import pagination %}
+{% block title %}Users{% endblock %}
+{% block content %}
+    <h1>Users</h1>
+    <div class="table-wrap">
+        <table>
+            <thead><tr><th scope="col">Username</th><th scope="col">Email</th><th scope="col">Role</th></tr></thead>
+            <tbody>
+            {% for user in page.items %}
+                <tr>
+                    <td><a href="{{ url_for('crm.user_detail', user_id=user.id) }}">{{ user.username }}</a></td>
+                    <td>{{ user.email }}</td>
+                    <td>{{ user.role }}</td>
+                </tr>
+            {% else %}
+                <tr><td colspan="3">No users found.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {{ pagination(page, 'crm.users') }}
+{% endblock %}

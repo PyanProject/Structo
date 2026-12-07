@@ -1,0 +1,26 @@
+{% extends 'crm/base.html' %}
+{% from 'crm/forms.html' import pagination, timestamp %}
+{% block title %}Generation jobs{% endblock %}
+{% block content %}
+    <h1>Generation jobs</h1>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr><th scope="col">Job ID</th><th scope="col">Owner</th><th scope="col">Status</th><th scope="col">Created</th></tr>
+            </thead>
+            <tbody>
+            {% for job in page.items %}
+                <tr>
+                    <td><a href="{{ url_for('crm.job_detail', job_id=job.id) }}">{{ job.id }}</a></td>
+                    <td><a href="{{ url_for('crm.user_detail', user_id=job.owner_id) }}">User #{{ job.owner_id }}</a></td>
+                    <td>{{ statuses[job.id] | capitalize }}</td>
+                    <td>{{ timestamp(job.created_at) }}</td>
+                </tr>
+            {% else %}
+                <tr><td colspan="4">No generation jobs.</td></tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {{ pagination(page, 'crm.jobs') }}
+{% endblock %}
