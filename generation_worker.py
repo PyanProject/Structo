@@ -10,9 +10,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic, sleep
 
-from filelock import FileLock, Timeout
-
-from generation_artifacts import MAX_OBJ_BYTES
+from generation_artifacts import MAX_OBJ_BYTES, validate_obj
 
 
 HOST = "127.0.0.1"
@@ -86,9 +84,9 @@ def process(api, job, run_generation, device, staging_root):
             with TemporaryDirectory(dir=staging_root) as temporary:
                 target = Path(temporary) / "result.obj"
                 run_generation(job["prompt"], 8, 42, target, device)
-                if not 0 < target.stat().st_size <= MAX_OBJ_BYTES:
-                    raise ValueError("Invalid artifact size.")
-                content = target.read_bytes()
+                with target.open("rb") as stream:
+                    content = stream.read(MAX_OBJ_BYTES + 1)
+                validate_obj(content)
         except Exception:
             print("Generation attempt failed.", file=sys.stderr, flush=True)
             if not lost.is_set():
@@ -134,6 +132,8 @@ def main():
     if not re.fullmatch(r"[a-f0-9]{64}", token) or not 1 <= args.port <= 65535:
         parser.error("Provide a 64-character lowercase hex STRUCTO_WORKER_TOKEN and a valid port.")
     sys.addaudithook(loopback_only)
+
+    from filelock import FileLock, Timeout
 
     from shape_server import CACHE, PROJECT, run_generation, torch
 

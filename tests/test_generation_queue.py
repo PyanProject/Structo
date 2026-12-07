@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Event, Thread
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -16,9 +16,11 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
+from werkzeug.serving import make_server
 
 from generation_artifacts import MAX_OBJ_BYTES
 from generation_queue import MAX_ATTEMPTS, filename
+from generation_worker import WorkerAPI, poll
 from structo_db import ArtifactNamespace, User, db, postgres_url
 
 
@@ -63,6 +65,7 @@ class GenerationQueueTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         self.app = module.app
+        self.request_handler = module.LocalRequestHandler
 
         @self.app.errorhandler(Exception)
         def surface_unexpected_error(error):
@@ -231,3 +234,83 @@ class GenerationQueueTests(unittest.TestCase):
         with self.owner.get(result["model_url"]) as artifact:
             self.assertEqual(artifact.status_code, 200)
             self.assertTrue(artifact.data == content, "Stored OBJ differs from the upload.")
+
+    def test_api_rejects_invalid_obj_before_publishing(self):
+        job = self.submit()
+        claim = self.worker_post("claim").json
+        for invalid in (
+            b"not an OBJ",
+            OBJ.replace(b"1 2 3", b"1 2 9"),
+            OBJ + b"mtllib external.mtl\n",
+            b"v 0 0 0\nv 1 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+        ):
+            self.assertEqual(self.complete(claim, invalid).status_code, 400)
+            self.assertEqual(self.owner.get(job["status_url"]).json["status"], "running")
+            self.assertEqual(list(self.app.config["ARTIFACT_ROOT"].rglob("*.obj")), [])
+        self.assertEqual(self.complete(claim, OBJ + b"v 2 0 0\nf 1 2 4\n").status_code, 204)
+
+    def test_browser_tracks_explicit_fake_worker_and_downloads(self):
+        try:
+            from playwright.sync_api import expect, sync_playwright
+        except ImportError:
+            self.skipTest("Install Playwright in the web environment for the fake-worker browser check.")
+
+        server = make_server("127.0.0.1", 0, self.app, threaded=True,
+                             request_handler=self.request_handler)
+        self.addCleanup(server.server_close)
+        server_thread = Thread(target=server.serve_forever)
+        server_thread.start()
+        self.addCleanup(server_thread.join)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        release = Event()
+
+        def fake_shap_e(prompt, steps, seed, target, device):
+            self.assertEqual((prompt, steps, seed, device), ("synthetic blue cube", 8, 42, "fake"))
+            if not release.wait(30):
+                raise TimeoutError("Browser did not release the explicit fake worker.")
+            target.write_bytes(OBJ)
+
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"))
+            context = browser.new_context(service_workers="block")
+            context.route("**/*", lambda route: (
+                route.continue_() if route.request.url.startswith(origin + "/") else route.abort()
+            ))
+            page = context.new_page()
+            page.goto(origin + "/generate")
+            page.locator("#account-link").click()
+            page.locator("#login-username").fill("demo-owner")
+            page.locator("#login-password").fill(self.password)
+            with page.expect_navigation():
+                page.locator("#login-button").click()
+
+            page.locator("#search-input").fill("synthetic blue cube")
+            with page.expect_response(lambda response: response.url == origin + "/generate_model") as submitted:
+                page.locator("#generate-button").click()
+            self.assertEqual(submitted.value.status, 202)
+            job = submitted.value.json()
+            progress = page.get_by_role("status")
+            expect(progress).to_contain_text("Ожидание в очереди")
+            with ThreadPoolExecutor(max_workers=1) as pool, TemporaryDirectory() as staging:
+                fake_worker = pool.submit(poll, WorkerAPI(server.server_port, self.worker_token),
+                                          fake_shap_e, "fake", staging, True)
+                try:
+                    expect(progress).to_contain_text("Создание модели")
+                    with page.expect_response(lambda response: response.url == origin + job["status_url"]):
+                        page.reload()
+                    expect(progress).to_contain_text("Создание модели")
+                finally:
+                    release.set()
+                self.assertEqual(fake_worker.result(timeout=30), 0)
+            expect(progress).to_be_hidden()
+            expect(page.locator("#download-button")).to_be_visible(timeout=15000)
+            result = self.owner.get(job["status_url"]).json
+            with self.owner.get(result["download_url"]) as response:
+                self.assertEqual(response.data, OBJ)
+                self.assertIn("attachment", response.headers["Content-Disposition"])
+            page.locator("#download-button").click()
+            with page.expect_download() as downloaded:
+                page.locator('.format-card[data-format="stl"]').click()
+            self.assertTrue(downloaded.value.suggested_filename.endswith(".stl"))
+            browser.close()

@@ -3,6 +3,9 @@ let scene, camera, renderer, controls, loadedModel;
 let isModelLoaded = false;
 let generationInProgress = false;
 let lastGeneratedPrompt = '';
+let modelLoadSequence = 0;
+const jobIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+const statusPath = jobId => `/generation_progress/${jobId}`;
 
 // Идеи для промптов
 globallang = "";
@@ -249,19 +252,20 @@ function setupEventListeners() {
 }
 
 function checkForPreviousGeneration() {
-    const job = sessionStorage.getItem('generationStatusUrl');
-    if (job && /^\/generation_progress\/[0-9a-f-]{36}$/.test(job)) {
-        generateModel('', job);
+    const savedStatus = sessionStorage.getItem('generationStatusUrl');
+    const jobId = savedStatus?.split('/').pop();
+    if (jobIdPattern.test(jobId) && savedStatus === statusPath(jobId)) {
+        generateModel('', jobId);
         return;
     }
     const model = localModelUrl(localStorage.getItem('lastModelUrl'));
     if (model) loadModelWithRetry(model.pathname);
 }
 
-async function generateModel(prompt, statusUrl = null) {
+async function generateModel(prompt, jobId = null) {
     if (generationInProgress) return;
     const message = (ru, en) => globallang === 'en' ? en : ru;
-    if (!statusUrl && !prompt.trim()) {
+    if (!jobId && !prompt.trim()) {
         showError(message('Введите описание модели.', 'Enter a model prompt.'));
         return;
     }
@@ -273,22 +277,30 @@ async function generateModel(prompt, statusUrl = null) {
     button.disabled = true;
     document.getElementById('error-message').style.display = 'none';
     document.getElementById('download-button').style.display = 'none';
+    document.getElementById('refresh-button')?.remove();
+    modelLoadSequence++;
     removeLoadedModel();
     progress.style.display = 'block';
     text.textContent = message('Отправка запроса…', 'Submitting job…');
 
     try {
-        if (!statusUrl) {
+        if (!jobId) {
             prompt = await translateToEnglish(prompt);
             const response = await structoPost('/generate_model', { body: JSON.stringify({ prompt }) });
             const job = await response.json();
             if (!response.ok) throw new Error(job.message);
-            statusUrl = job.status_url;
-            sessionStorage.setItem('generationStatusUrl', statusUrl);
+            if (!jobIdPattern.test(job.job_id) || job.status_url !== statusPath(job.job_id)) throw new Error();
+            jobId = job.job_id;
+            sessionStorage.setItem('generationStatusUrl', statusPath(jobId));
         }
 
         while (true) {
-            const response = await fetch(statusUrl);
+            const response = await fetch(statusPath(jobId)).catch(() => null);
+            if (!response || response.status >= 500) {
+                text.textContent = message('Повторная проверка состояния…', 'Reconnecting to job status…');
+                await new Promise(resolve => setTimeout(resolve, 2000));
+                continue;
+            }
             if (response.status === 401) {
                 throw new Error(message('Войдите, чтобы продолжить просмотр задачи.', 'Sign in to resume tracking the job.'));
             }
@@ -298,19 +310,23 @@ async function generateModel(prompt, statusUrl = null) {
             }
             if (!response.ok) throw new Error();
             const job = await response.json();
+            if (job.job_id !== jobId) throw new Error();
 
             if (job.status === 'succeeded') {
+                const model = localModelUrl(job.model_url);
+                if (!model) throw new Error();
                 sessionStorage.removeItem('generationStatusUrl');
                 lastGeneratedPrompt = job.prompt;
-                localStorage.setItem('lastModelUrl', job.model_url);
-                addRefreshButton(job.model_url, true);
-                loadModelWithRetry(job.model_url);
+                localStorage.setItem('lastModelUrl', model.pathname);
+                addRefreshButton(model.pathname, true);
+                loadModelWithRetry(model.pathname);
                 return;
             }
             if (job.status === 'failed') {
                 sessionStorage.removeItem('generationStatusUrl');
                 throw new Error(message('Не удалось создать модель.', 'Generation failed.'));
             }
+            if (job.status !== 'running' && job.status !== 'queued') throw new Error();
             text.textContent = job.status === 'running'
                 ? message('Создание модели…', 'Generating model…')
                 : message('Ожидание в очереди…', 'Waiting in queue…');
@@ -339,6 +355,7 @@ function localModelUrl(value) {
 }
 
 function loadModelWithRetry(modelUrl, maxRetries = 3) {
+    const sequence = ++modelLoadSequence;
     const url = localModelUrl(modelUrl);
     if (!url) {
         showError('Некорректный адрес модели');
@@ -361,9 +378,8 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
         errorElement.style.display = 'none';
     }
     
-    attemptLoad();
-
     function attemptLoad() {
+        if (sequence !== modelLoadSequence) return;
         console.log(`Попытка загрузки модели ${retries + 1}/${maxRetries + 1}`);
         console.log('URL модели для загрузки:', modelUrl);
         
@@ -375,6 +391,7 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
             modelUrl,
             // Обработчик успешной загрузки
             (object) => {
+                if (sequence !== modelLoadSequence) return;
                 console.log('Модель успешно загружена');
                 
                 // Удаляем старую модель, если есть
@@ -458,6 +475,7 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
             },
             // Обработчик ошибок
             (error) => {
+                if (sequence !== modelLoadSequence) return;
                 console.error('Ошибка при загрузке модели:', error);
                 
                 if (retries < maxRetries) {

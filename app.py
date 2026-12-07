@@ -24,7 +24,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.serving import WSGIRequestHandler
 
 import generation_queue as queue
-from generation_artifacts import MAX_OBJ_BYTES
+from generation_artifacts import MAX_OBJ_BYTES, validate_obj
 from model_converter import ModelConverter
 from structo_db import ArtifactNamespace, AuditEvent, DownloadedFile, GenerationJob, User, db, postgres_url
 
@@ -500,8 +500,12 @@ def worker_complete(job_id):
     if job is not None and job.state == "succeeded":
         return "", 204
     require_live_attempt(job, queue.database_time())
-    if not content or request.mimetype != "model/obj":
+    if request.mimetype != "model/obj":
         abort(400, description="An OBJ result is required.")
+    try:
+        validate_obj(content)
+    except ValueError:
+        abort(400, description="The result is not a valid Shap-E OBJ.")
     directory = owner_artifact_directory(job.owner_id)
     path = safe_path(directory, queue.filename(job.id))
     directory.mkdir(parents=True, exist_ok=True)
