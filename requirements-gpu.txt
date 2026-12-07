@@ -1,0 +1,6 @@
+# Install or reuse the matching CUDA builds of torch and torchvision first.
+torch==2.5.1
+torchvision==0.20.1
+psutil==7.0.0
+numpy==2.2.3
+shap-e @ git+https://github.com/openai/shap-e.git@50131012ee11c9d2617f3886c10f000d3c7a3b43

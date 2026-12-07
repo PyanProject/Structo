@@ -8,7 +8,7 @@
 
     <!-- Favicon с корректным URL-кодированием -->
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 24 24' fill='none' stroke='%236c43ff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z'%3E%3C/path%3E%3Cpolyline points='7.5 4.21 12 6.81 16.5 4.21'%3E%3C/polyline%3E%3Cpolyline points='7.5 19.79 7.5 14.6 3 12'%3E%3C/polyline%3E%3Cpolyline points='21 12 16.5 14.6 16.5 19.79'%3E%3C/polyline%3E%3Cpolyline points='3.27 6.96 12 12.01 20.73 6.96'%3E%3C/polyline%3E%3Cline x1='12' y1='22.08' x2='12' y2='12'%3E%3C/line%3E%3C/svg%3E">
-    <link rel="alternate icon" type="image/png" href="favicon.png">
+    <link rel="alternate icon" href="{{ url_for('static', filename='pictures/mfavicon.ico') }}">
 
     <!-- Подключаем библиотеки Three.js -->
     <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
@@ -164,191 +164,20 @@
 
     <script>
         // Данные о модели, переданные с сервера
-        const modelUrl = "{{ model_url }}";
-        const downloadUrl = "{{ download_url }}";
-        const modelPrompt = "{{ prompt }}";
+        const modelUrl = {{ model_url|tojson }};
+        const downloadUrl = {{ download_url|tojson }};
         
         // Глобальные переменные для сцены
         let scene, camera, renderer, controls, loadedModel;
         
-        // Функция для конвертации HTTP в HTTPS при необходимости
-        function secureUrl(url) {
-            // Если страница использует HTTPS, убедимся, что все URL тоже используют HTTPS
-            if (window.location.protocol === 'https:' && url.startsWith('http:')) {
-                console.log('Конвертация HTTP URL в HTTPS:', url);
-                return url.replace('http:', 'https:');
-            }
-            return url;
-        }
-        
-        // Функция для проверки, является ли URL абсолютным (т.е. начинается с http:// или https://)
-        function isAbsoluteUrl(url) {
-            return /^https?:\/\//i.test(url);
-        }
-        
-        // Функция для преобразования абсолютного URL в относительный
-        function makeRelativeUrl(url) {
-            try {
-                // Если URL абсолютный
-                if (isAbsoluteUrl(url)) {
-                    // Создаем объект URL
-                    const urlObj = new URL(url);
-                    
-                    // Проверяем, совпадает ли домен
-                    if (urlObj.hostname === window.location.hostname) {
-                        console.log('Преобразование абсолютного URL в относительный:', url);
-                        // Возвращаем только путь и параметры
-                        return urlObj.pathname + urlObj.search + urlObj.hash;
-                    }
-                }
-            } catch (e) {
-                console.error('Ошибка при преобразовании URL:', e);
-            }
-            // Возвращаем исходный URL, если не смогли преобразовать
-            return url;
-        }
-        
-        // Функция для проверки и загрузки файла модели с несколькими вариантами URL
-        function checkAndLoadFile(initialUrl, attempt = 1, maxAttempts = 10) {
-            // Массив возможных базовых URL для проверки
-            const possibleBaseUrls = [
-                '', // относительный путь
-                window.location.origin + '/', // текущий домен
-                'http://176.195.116.69:5678/' // IP-адрес сервера с портом
-            ];
-            
-            // Получаем имя файла из URL
-            const filename = initialUrl.split('/').pop();
-            const modelPathPart = 'static/models/' + filename;
-            
-            console.log(`Попытка ${attempt}/${maxAttempts}: Проверка доступности файла модели`);
-            console.log('Исходный URL модели:', initialUrl);
-            
-            // Выполняем последовательную проверку всех возможных URL
-            tryNextUrl(0);
-            
-            function tryNextUrl(urlIndex) {
-                if (urlIndex >= possibleBaseUrls.length) {
-                    // Если перепробовали все базовые URL в текущей попытке
-                    if (attempt < maxAttempts) {
-                        // Показываем сообщение о повторной попытке
-                        showErrorMessage(`Ожидание загрузки модели... (${attempt}/${maxAttempts})`);
-                        
-                        // Повторяем весь процесс через 1 секунду
-                        setTimeout(() => {
-                            checkAndLoadFile(initialUrl, attempt + 1, maxAttempts);
-                        }, 1000);
-                    } else {
-                        showErrorMessage('Не удалось загрузить модель. Файл недоступен по всем известным путям.');
-                    }
-                    return;
-                }
-                
-                // Формируем полный URL для текущей попытки
-                let currentUrl = possibleBaseUrls[urlIndex] + modelPathPart;
-                
-                // Добавляем параметр no-cache
-                currentUrl = currentUrl.includes('?') 
-                    ? `${currentUrl}&nocache=${new Date().getTime()}` 
-                    : `${currentUrl}?nocache=${new Date().getTime()}`;
-                
-                console.log(`Проверка URL ${urlIndex+1}/${possibleBaseUrls.length}:`, currentUrl);
-                
-                // Выполняем HEAD-запрос для проверки наличия файла
-                fetch(currentUrl, { method: 'HEAD' })
-                    .then(response => {
-                        if (response.ok) {
-                            const fileSize = response.headers.get('Content-Length');
-                            console.log('Файл модели найден по URL:', currentUrl);
-                            console.log('Размер файла:', fileSize || 'не указан');
-                            
-                            // Файл найден, загружаем модель
-                            showErrorMessage('Модель найдена, загрузка...');
-                            loadModel(currentUrl);
-                        } else {
-                            console.log(`URL ${currentUrl} вернул статус ${response.status}, пробуем следующий...`);
-                            tryNextUrl(urlIndex + 1);
-                        }
-                    })
-                    .catch(error => {
-                        console.error(`Ошибка при проверке URL ${currentUrl}:`, error);
-                        // При ошибке пробуем следующий URL
-                        tryNextUrl(urlIndex + 1);
-                    });
-            }
-        }
-        
-        // При загрузке страницы
         document.addEventListener('DOMContentLoaded', function() {
-            // Выводим информацию для отладки
-            console.log('Страница view_model загружена');
-            console.log('Полученный URL модели:', modelUrl);
-            console.log('Полученный URL для скачивания:', downloadUrl);
-            console.log('Полученный промпт:', modelPrompt);
-            
-            // Скрываем загрузочный экран
             document.getElementById('loader-overlay').style.display = 'none';
-            
-            // Инициализируем сцену
             initScene();
-            
-            // Добавляем дополнительную проверку URL модели
-            if (modelUrl && modelUrl.trim() !== '') {
-                // Декодируем URL, если он закодирован
-                let decodedUrl = modelUrl;
-                try {
-                    // Проверяем, если URL уже декодирован
-                    if (modelUrl.indexOf('%') !== -1) {
-                        decodedUrl = decodeURIComponent(modelUrl);
-                        console.log('URL модели декодирован:', decodedUrl);
-                    }
-                } catch (error) {
-                    console.error('Ошибка при декодировании URL:', error);
-                }
-                
-                // Начинаем проверку и загрузку модели с несколькими вариантами URL
-                checkAndLoadFile(decodedUrl);
-            } else {
-                console.error('URL модели отсутствует или пуст');
-                showErrorMessage('URL модели не указан. Невозможно загрузить модель.');
-            }
-            
-            // Настраиваем ссылку для скачивания
-            if (downloadUrl && downloadUrl.trim() !== '') {
-                let decodedDownloadUrl = downloadUrl;
-                try {
-                    if (downloadUrl.indexOf('%') !== -1) {
-                        decodedDownloadUrl = decodeURIComponent(downloadUrl);
-                        console.log('URL для скачивания декодирован:', decodedDownloadUrl);
-                    }
-                } catch (error) {
-                    console.error('Ошибка при декодировании URL для скачивания:', error);
-                }
-                
-                // Исправляем URL для скачивания
-                let processedDownloadUrl = decodedDownloadUrl;
-                
-                // Пробуем преобразовать в относительный URL, если возможно
-                if (isAbsoluteUrl(processedDownloadUrl)) {
-                    let relativeUrl = makeRelativeUrl(processedDownloadUrl);
-                    if (relativeUrl !== processedDownloadUrl) {
-                        processedDownloadUrl = relativeUrl;
-                    } else {
-                        // Иначе преобразуем HTTP в HTTPS
-                        processedDownloadUrl = secureUrl(processedDownloadUrl);
-                    }
-                }
-                
-                document.getElementById('download-url').href = processedDownloadUrl;
-                document.getElementById('download-button').style.display = 'block';
-                document.getElementById('download-link-container').style.display = 'block';
-            } else {
-                console.warn('URL для скачивания отсутствует');
-                document.getElementById('download-button').style.display = 'none';
-                document.getElementById('download-link-container').style.display = 'none';
-            }
+            loadModel(modelUrl);
+            document.getElementById('download-button').style.display = 'block';
+            document.getElementById('download-link-container').style.display = 'block';
         });
-        
+
         // Функция для отображения сообщения об ошибке
         function showErrorMessage(message) {
             // Создаем элемент сообщения, если его нет
@@ -483,12 +312,6 @@
                 function(error) {
                     console.error('Ошибка при загрузке модели:', error);
                     showErrorMessage('Ошибка при загрузке 3D модели. Проверьте консоль для получения подробностей.');
-                    
-                    // Попробуем загрузить повторно через 3 секунды
-                    setTimeout(() => {
-                        console.log('Повторная попытка загрузки модели...');
-                        loadModel(url + '&retry=' + Math.random());
-                    }, 3000);
                 }
             );
         }
@@ -523,46 +346,9 @@
         
         // Функция для скачивания модели
         function downloadModel() {
-            if (downloadUrl) {
-                try {
-                    let actualDownloadUrl = downloadUrl;
-                    if (downloadUrl.indexOf('%') !== -1) {
-                        actualDownloadUrl = decodeURIComponent(downloadUrl);
-                    }
-                    
-                    // Обработка URL для предотвращения ошибок Mixed Content
-                    if (isAbsoluteUrl(actualDownloadUrl)) {
-                        let relativeUrl = makeRelativeUrl(actualDownloadUrl);
-                        if (relativeUrl !== actualDownloadUrl) {
-                            actualDownloadUrl = relativeUrl;
-                        } else {
-                            actualDownloadUrl = secureUrl(actualDownloadUrl);
-                        }
-                    }
-                    
-                    console.log('Скачивание модели по URL:', actualDownloadUrl);
-                    window.location.href = actualDownloadUrl;
-                } catch (error) {
-                    console.error('Ошибка при скачивании модели:', error);
-                    
-                    // В случае ошибки, попробуем использовать относительный путь
-                    try {
-                        const filename = downloadUrl.split('/').pop();
-                        const localUrl = `/static/models/${filename}`;
-                        console.log('Попытка скачивания из локального хранилища:', localUrl);
-                        window.location.href = localUrl;
-                    } catch (fallbackError) {
-                        console.error('Ошибка при попытке скачивания из локального хранилища:', fallbackError);
-                        showErrorMessage('Не удалось скачать модель. Пожалуйста, попробуйте позже.');
-                    }
-                }
-            } else {
-                console.error('URL для скачивания отсутствует');
-                showErrorMessage('URL для скачивания не указан.');
-            }
+            window.location.assign(downloadUrl);
         }
-        
-        // Функции для работы с авторизацией (те же, что в основном scripts.js)
+
         function openModal() {
             document.getElementById('modal-overlay').style.display = 'flex';
         }

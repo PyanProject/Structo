@@ -182,21 +182,6 @@ document.addEventListener('DOMContentLoaded', function() {
                 }
             }
         });
-        // Добавляем обработчик mouseleave для user-menu (только один раз)
-        if (!userMenu.hasMouseleaveHandler) {
-            userMenu.addEventListener('mouseleave', function(event) {
-                let toElement = event.relatedTarget || event.toElement;
-                if (accountLink.contains(toElement)) {
-                    return;
-                }
-                if (userMenu.style.display === 'block') {
-                    if (typeof accountLink.onclick === 'function') {
-                        accountLink.onclick();
-                    }
-                }
-            });
-            userMenu.hasMouseleaveHandler = true;
-        }
     }
 
     // Обработчик для кнопки 'Подписки' на главной (теперь это button)
@@ -562,9 +547,6 @@ function checkForPreviousGeneration() {
         // Если lastDownloadUrl не задан, создаем его на основе lastModelUrl
         if (!lastDownloadUrl) {
             let downloadUrl = lastModelUrl;
-            if (downloadUrl.startsWith('/')) {
-                downloadUrl = `http://176.195.64.215:5678${downloadUrl}`;
-            }
             downloadUrl = downloadUrl.includes('?') ? 
                 `${downloadUrl}&download=true` : 
                 `${downloadUrl}?download=true`;
@@ -576,12 +558,7 @@ function checkForPreviousGeneration() {
         // Отображаем текущую фазу генерации если она есть, иначе считаем что генерация завершена
         displayGenerationPhase(generationPhase || 'completed');
         
-        // Преобразуем URL модели, если он относительный
-        let modelUrl = lastModelUrl;
-        if (modelUrl.startsWith('/')) {
-            modelUrl = `http://176.195.64.215:5678${modelUrl}`;
-            console.log('Преобразован URL модели:', modelUrl);
-        }
+        const modelUrl = lastModelUrl;
         
         // Загружаем модель
         loadModelWithRetry(modelUrl + '?t=' + new Date().getTime());
@@ -747,7 +724,7 @@ async function generateModel(prompt) {
     generateButton.style.opacity = '0.5';
     
     // URL прокси-сервера на VDS
-    const proxyUrl = "/proxy/generate";
+    const proxyUrl = "/generate_model";
     
     console.log('Отправка запроса через прокси-сервер:', proxyUrl);
     // Отправляем запрос на генерацию через прокси
@@ -906,7 +883,7 @@ function startModelMonitoring(modelUrl) {
 // Изменяем функцию checkGenerationProgress для работы через прокси
 function checkGenerationProgress() {
     // Получаем URL для проверки прогресса из localStorage
-    const progressCheckUrl = localStorage.getItem('progressCheckUrl') || "/proxy/progress";
+    const progressCheckUrl = "/generation_progress";
     
     fetch(progressCheckUrl)
         .then(response => response.json())
@@ -965,6 +942,18 @@ function checkGenerationProgress() {
 
 // Функция для надежной загрузки модели с повторными попытками
 function loadModelWithRetry(modelUrl, maxRetries = 3) {
+    try {
+        const url = new URL(modelUrl, window.location.origin);
+        if (url.origin !== window.location.origin) {
+            showError('Модель недоступна на этом сервере');
+            return;
+        }
+        modelUrl = url.pathname + url.search;
+    } catch {
+        showError('Некорректный адрес модели');
+        return;
+    }
+
     let retries = 0;
     
     // Проверяем, определен ли URL
@@ -1011,32 +1000,6 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
     } else if (typeof modelUrl === 'string' && modelUrl.startsWith('/static/models/')) {
         console.log('Использование модели с VDS:', modelUrl);
         attemptLoad();
-    } else if (typeof modelUrl === 'string' && modelUrl.startsWith('http://176.195.64.215:5678')) {
-        // Старый формат полного URL - извлекаем имя файла и заменяем на URL прокси-сервера
-        const urlParts = modelUrl.split('/');
-        const filename = urlParts[urlParts.length - 1].split('?')[0];
-        const downloadUrl = `/proxy/download/${filename}`;
-        
-        console.log('Запрос на скачивание модели на VDS:', downloadUrl);
-        
-        // Отправляем запрос на скачивание файла на VDS
-        fetch(downloadUrl)
-            .then(response => response.json())
-            .then(data => {
-                if (data.status === 'success') {
-                    console.log('Модель успешно скачана на VDS:', data.vds_model_url);
-                    // Загружаем модель с VDS
-                    modelUrl = data.vds_model_url;
-                    attemptLoad();
-                } else {
-                    console.error('Ошибка при скачивании модели на VDS:', data.message);
-                    showError('Ошибка при скачивании модели: ' + data.message);
-                }
-            })
-            .catch(error => {
-                console.error('Ошибка при запросе скачивания:', error);
-                showError('Ошибка при запросе скачивания модели');
-            });
     } else {
         console.log('Использование оригинального URL модели:', modelUrl);
         attemptLoad();
@@ -1153,7 +1116,7 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                     console.error('Превышено число попыток загрузки модели');
                     
                     // Получаем URL для проверки прогресса из localStorage
-                    const progressCheckUrl = localStorage.getItem('progressCheckUrl') || "http://176.195.64.215:5678/progress";
+                    const progressCheckUrl = "/generation_progress";
                     
                     fetch(progressCheckUrl, {
                         headers: {
@@ -1581,6 +1544,11 @@ function updateUserUI(username) {
             <button id="logout-button" class="btn-secondary" style="display:block; width:100%;">Выйти</button>
         `;
         document.querySelector('.header-right').appendChild(userMenu);
+        userMenu.addEventListener('mouseleave', event => {
+            if (!accountLink.contains(event.relatedTarget)) {
+                userMenu.style.display = 'none';
+            }
+        });
 
         // Кнопка выхода
         document.getElementById('logout-button').onclick = () => {
@@ -2088,28 +2056,10 @@ function clearGenerationData() {
 
 // Функция для проверки доступности локального сервера генерации
 function checkLocalServerAvailability() {
-    const proxyUrl = "/proxy/health";
-    console.log('Проверка доступности локального сервера через прокси:', proxyUrl);
-    
-    fetch(proxyUrl)
-    .then(response => {
-        if (response.ok) {
-            console.log('Локальный сервер доступен!');
-            return response.json();
-        } else {
-            throw new Error(`Сервер вернул статус ${response.status}`);
-        }
-    })
-    .then(data => {
-        console.log('Информация о сервере:', data);
-        // Сохраняем информацию о доступности GPU
-        localStorage.setItem('gpuAvailable', data.gpu_available || false);
-    })
-    .catch(error => {
-        console.error('Ошибка при проверке локального сервера:', error);
-        // Показываем сообщение об ошибке
-        showError('Локальный сервер генерации недоступен. Убедитесь, что скрипт shape_server.py запущен на вашем ПК.');
-    });
+    fetch('/check_generator_status')
+        .then(response => response.json())
+        .then(data => localStorage.setItem('gpuAvailable', Boolean(data.gpu_available)))
+        .catch(() => localStorage.setItem('gpuAvailable', false));
 }
 
 // Функция для открытия модального окна восстановления пароля

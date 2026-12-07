@@ -3,10 +3,8 @@ import os
 import sys
 import tempfile
 import shutil
-import uuid
 from pathlib import Path
 import trimesh
-import numpy as np
 import json
 
 class ModelConverter:
@@ -44,73 +42,53 @@ class ModelConverter:
         Returns:
             dict: Результат конвертации с путем к новому файлу или сообщением об ошибке
         """
-        if target_format not in self.SUPPORTED_FORMATS:
-            return {'success': False, 'error': f'Неподдерживаемый формат: {target_format}'}
-        
-        try:
-            # Полный путь к исходной модели
-            source_path = os.path.join(self.models_dir, model_filename)
-            
-            # Проверяем существование файла
-            if not os.path.exists(source_path):
-                return {'success': False, 'error': f'Файл не найден: {source_path}'}
-            
-            # Создаем имя для конвертированного файла
-            base_name = os.path.splitext(model_filename)[0]
-            target_extension = self.SUPPORTED_FORMATS[target_format]['extension']
-            target_filename = f"{base_name}_{target_format}{target_extension}"
-            target_path = os.path.join(self.converted_dir, target_filename)
-            
-            # Проверяем, существует ли уже конвертированный файл
-            if os.path.exists(target_path):
-                # Возвращаем путь к существующему файлу
-                relative_path = os.path.join('static/models/converted', target_filename)
-                return {
-                    'success': True, 
-                    'filename': target_filename,
-                    'path': target_path,
-                    'url': relative_path
-                }
-            
-            # Загружаем модель с помощью trimesh
-            mesh = trimesh.load(source_path)
-            
-            # Сохраняем в целевом формате
-            if target_format == 'obj':
-                # Если исходный формат уже OBJ, просто копируем файл
-                shutil.copy(source_path, target_path)
-            elif target_format in ['stl', 'ply', 'off', 'glb', 'dae']:
-                # Форматы, которые напрямую поддерживаются trimesh
-                mesh.export(target_path)
-            else:
-                return {'success': False, 'error': f'Конвертация в формат {target_format} не реализована'}
-            
-            # Проверяем, что файл был создан
-            if not os.path.exists(target_path):
-                return {'success': False, 'error': 'Ошибка при создании конвертированного файла'}
-            
-            # Возвращаем относительный путь для использования в URL
-            relative_path = os.path.join('static/models/converted', target_filename)
-            return {
-                'success': True, 
-                'filename': target_filename,
-                'path': target_path,
-                'url': relative_path
-            }
-            
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-    
+        if not isinstance(target_format, str) or target_format not in self.SUPPORTED_FORMATS:
+            return {'success': False, 'error': 'Неподдерживаемый формат'}
+        if not model_filename or Path(model_filename).name != model_filename:
+            return {'success': False, 'error': 'Некорректное имя файла'}
 
-    
-    def get_supported_formats(self):
+        source = Path(self.models_dir) / model_filename
+        if not source.is_file():
+            return {'success': False, 'error': 'Файл не найден'}
+
+        extension = self.SUPPORTED_FORMATS[target_format]['extension']
+        target = Path(self.converted_dir) / f"{source.stem}_{target_format}{extension}"
+        try:
+            if not target.is_file() or target.stat().st_size == 0:
+                with tempfile.NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as stream:
+                    staged = Path(stream.name)
+                    try:
+                        if target_format == 'obj':
+                            with source.open('rb') as original:
+                                shutil.copyfileobj(original, stream)
+                        else:
+                            data = trimesh.load(source).export(file_type=target_format)
+                            stream.write(data.encode('utf-8') if isinstance(data, str) else data)
+                        stream.close()
+                        if staged.stat().st_size == 0:
+                            return {'success': False, 'error': 'Конвертация вернула пустой файл'}
+                        staged.replace(target)
+                    finally:
+                        stream.close()
+                        staged.unlink(missing_ok=True)
+            return {
+                'success': True,
+                'filename': target.name,
+                'path': str(target),
+                'url': f'static/models/converted/{target.name}',
+            }
+        except Exception as error:
+            return {'success': False, 'error': str(error)}
+
+    @classmethod
+    def get_supported_formats(cls):
         """Возвращает список поддерживаемых форматов
         
         Returns:
             list: Список словарей с информацией о форматах
         """
         formats = []
-        for format_id, info in self.SUPPORTED_FORMATS.items():
+        for format_id, info in cls.SUPPORTED_FORMATS.items():
             formats.append({
                 'id': format_id,
                 'name': info['description'],

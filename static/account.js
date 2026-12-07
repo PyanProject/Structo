@@ -437,12 +437,12 @@ function formatDate(dateString) {
 
 // Просмотр модели
 function viewModel(filename) {
-    window.location.href = `/view_model?filename=${filename}`;
+    window.location.href = `/view_model?filename=${encodeURIComponent(filename)}`;
 }
 
 // Скачивание модели
 function downloadModel(filename) {
-    window.location.href = `/download_model/${filename}`;
+    window.location.href = `/download_model/${encodeURIComponent(filename)}`;
 }
 
 // Добавление обработчиков событий для форм

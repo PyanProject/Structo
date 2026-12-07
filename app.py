@@ -1,22 +1,16 @@
-from flask import Flask, request, render_template, send_from_directory, redirect, url_for, jsonify, session, send_file, Response, make_response
+from flask import Flask, request, render_template, send_from_directory, redirect, url_for, jsonify, session
 import os
-import sqlite3
+import re
+from pathlib import Path
+from secrets import token_hex
 from datetime import datetime, timedelta
 from flask_sqlalchemy import SQLAlchemy
 from werkzeug.security import generate_password_hash, check_password_hash
-import tempfile
-from werkzeug.utils import secure_filename
-import base64
-import requests
-from config import GENERATION_API_URL, HEALTH_CHECK_URL, REQUEST_TIMEOUT
-from remote_generator import check_generator_status, generate_model, serve_model_file, download_model_file, check_generation_progress
-from flask_cors import CORS
-import json
 import smtplib
+import ssl
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from random import randint
-from translator import translate
 from model_converter import ModelConverter
 
 # =============================================================================
@@ -25,26 +19,26 @@ from model_converter import ModelConverter
 
 # Создаем приложение с относительной конфигурацией
 app = Flask(__name__, instance_relative_config=True)
-CORS(app)
+MODELS_FOLDER = Path(app.static_folder) / "models"
+app.config["SECRET_KEY"] = os.environ.get("STRUCTO_SECRET_KEY") or token_hex(32)
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-# Задаем путь для загрузки сгенерированных моделей
-UPLOAD_FOLDER = os.path.join(app.root_path, 'static', 'models')
-app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+# Local development uses a separate database. The historical SQLite is a backup.
+local_db = os.environ.get("STRUCTO_LOCAL_DB")
+if local_db:
+    db_file = Path(local_db).resolve()
+    backup = Path(app.instance_path) / "users.db"
+    if db_file == backup.resolve() or (db_file.exists() and backup.exists() and db_file.samefile(backup)):
+        raise RuntimeError("Выберите отдельный SQLite-файл для разработки")
+    app.config["SQLALCHEMY_DATABASE_URI"] = f"sqlite:///{db_file.as_posix()}"
+else:
+    app.config["SQLALCHEMY_DATABASE_URI"] = "sqlite://"
 
-# Создаем папку instance для базы данных, если её ещё нет
-os.makedirs(app.instance_path, exist_ok=True)
-DB_PATH = os.path.join(app.instance_path, 'users.db')
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + DB_PATH + '?mode=rw'
-
-# Другие настройки приложения
-app.config['SECRET_KEY'] = '8fe72d74a14c657fa1b81fc4ffdc4c6e8a13243f48a97110'
-app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
-app.config['SESSION_COOKIE_DURATION'] = timedelta(days=30)
-
-# =============================================================================
-# Инициализация базы данных
-# =============================================================================
+SMTP_HOST = os.environ.get("STRUCTO_SMTP_HOST")
+SMTP_USER = os.environ.get("STRUCTO_SMTP_USER")
+SMTP_PASSWORD = os.environ.get("STRUCTO_SMTP_PASSWORD")
+SMTP_ENABLED = bool(SMTP_HOST and SMTP_USER and SMTP_PASSWORD)
 
 db = SQLAlchemy(app)
 
@@ -67,27 +61,6 @@ class DownloadedFile(db.Model):
     prompt = db.Column(db.String(500))  # Добавляем сохранение промпта
     download_time = db.Column(db.DateTime, default=datetime.utcnow)
 
-def check_db_tables():
-    """Проверяет структуру таблицы 'users' в базе данных."""
-    if not os.path.exists(DB_PATH):
-        print(f"[DB CHECK] Файл базы данных {DB_PATH} не найден.")
-        return
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("PRAGMA table_info('users');")
-    columns = cursor.fetchall()
-    print("[DB CHECK] Структура таблицы 'users':", columns)
-    conn.close()
-
-check_db_tables()
-
-# =============================================================================
-# Основные страницы
-# =============================================================================
-
-@app.before_request
-def before_request():
-    pass
 @app.route('/')
 def index():
     lang = session.get('lang', 'ru')  
@@ -113,8 +86,8 @@ def view_model():
     """Страница для просмотра сгенерированной модели"""
     prompt = request.args.get('prompt', 'Без описания')
     filename = request.args.get('filename', '')
-    model_url = request.args.get('model_url', '')
-    download_url = request.args.get('download_url', '')
+    model_url = url_for('serve_model', filename=filename) if filename and filename == Path(filename).name else ''
+    download_url = url_for('download_model', filename=filename) if model_url else ''
     
     # Если нет URL модели, перенаправляем на главную
     if not model_url:
@@ -143,7 +116,7 @@ def auth_status():
         if 'user_id' not in session:
             return jsonify({'authenticated': False}), 200
             
-        user = User.query.get(session['user_id'])
+        user = db.session.get(User, session['user_id'])
         if not user:
             return jsonify({'authenticated': False}), 200
             
@@ -163,10 +136,11 @@ def auth_status():
 def auth():
     print("[DEBUG] Получен запрос на /auth")
     print("[DEBUG] Content-Type:", request.headers.get('Content-Type'))
-    print("[DEBUG] Тело запроса:", request.get_data(as_text=True))
     
     try:
-        data = request.get_json()
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Ожидается JSON-объект'), 400
         action = data.get('action')
         print(f"[DEBUG] Action: {action}")
 
@@ -175,21 +149,15 @@ def auth():
             password = data.get('password')
             remember_me = data.get('remember_me', False)
             user = User.query.filter_by(username=username).first()
-            check_password = check_password_hash(user.password, password)
-            if user and check_password:
+            if user and isinstance(password, str) and check_password_hash(user.password, password):
                 session['user_id'] = user.id
                 session.permanent = remember_me
-                print(f"[DEBUG] Успешный вход: user_id={user.id}, remember_me={remember_me}, "
-                      f"session.permanent={session.permanent}")
                 return jsonify({'success': True})
-            elif user and not check_password:
-                return jsonify({'success': False, 'message': 'Неверный пароль'}), 401
-            elif not user and check_password:
-                return jsonify({'success': False, 'message': 'Неверный логин'}), 401
-            else:
-                return jsonify({'success': False, 'message': 'Неверный логин и пароль'}), 401
+            return jsonify({'success': False, 'message': 'Неверный логин или пароль'}), 401
 
         elif action == 'register':
+            if not SMTP_ENABLED:
+                return jsonify(success=False, message='Регистрация по email отключена'), 503
             username = data.get('username')
             password = data.get('password')
             email = data.get('email')
@@ -205,17 +173,11 @@ def auth():
             new_user = User(username=username, password=password_hash, email=email, confirmation_code=confirmation_code)
             db.session.add(new_user)
             db.session.commit()
-            db.session.close()
-            db.session.begin()
 
-            smtp_server = "smtp.yandex.ru"
-            smtp_port = 465
-            sender_email = "info.structo@yandex.ru"  
-            password = "quauawansqwxrrly"
 
             try:
                 msg = MIMEMultipart()
-                msg['From'] = sender_email
+                msg['From'] = SMTP_USER
                 msg['To'] = email
                 msg['Subject'] = "Добро пожаловать!"
 
@@ -232,8 +194,8 @@ def auth():
                 """
                 msg.attach(MIMEText(body, 'plain', 'utf-8'))  
 
-                with smtplib.SMTP_SSL(smtp_server, smtp_port) as server:
-                    server.login(sender_email, password)
+                with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=10, context=ssl.create_default_context()) as server:
+                    server.login(SMTP_USER, SMTP_PASSWORD)
                     server.send_message(msg)
                 
                 print(f"[DEBUG] Письмо успешно отправлено на {email}")
@@ -247,23 +209,23 @@ def auth():
             return response
         
         elif action == 'resend_code':
+            if not SMTP_ENABLED:
+                return jsonify(success=False, message='Отправка email отключена'), 503
             email = data.get('email')
             confirmation_code = randint(100000, 999999)
             print(f"[DEBUG] Отправка кода подтверждения на {email}")
             
-            smtp_server = "smtp.yandex.ru"
-            smtp_port = 465
-            sender_email = "info.structo@yandex.ru"  
-            password = "quauawansqwxrrly"
 
             user = User.query.filter_by(email=email).first()
+            if user is None:
+                return jsonify(success=False, message='Пользователь не найден'), 404
 
             user.confirmation_code = confirmation_code
             db.session.commit()
 
             try:
                 msg = MIMEMultipart()
-                msg['From'] = sender_email
+                msg['From'] = SMTP_USER
                 msg['To'] = email
                 msg['Subject'] = "Повторный код подтверждения"
 
@@ -277,8 +239,8 @@ def auth():
                 """
                 msg.attach(MIMEText(body, 'plain', 'utf-8'))  
 
-                with smtplib.SMTP_SSL(smtp_server, smtp_port) as server:
-                    server.login(sender_email, password)
+                with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=10, context=ssl.create_default_context()) as server:
+                    server.login(SMTP_USER, SMTP_PASSWORD)
                     server.send_message(msg)
                 
                 print(f"[DEBUG] Письмо успешно отправлено на {email}")
@@ -291,6 +253,8 @@ def auth():
             print("[DEBUG] Ответ:", response.get_data(as_text=True))
             return response
             
+        return jsonify(success=False, message='Неизвестное действие'), 400
+
     except Exception as e:
         print(f"[ERROR] Ошибка при обработке запроса: {str(e)}")
         return jsonify({'success': False, 'message': str(e)}), 500
@@ -335,258 +299,36 @@ def get_translation(key):
 # Маршруты для работы с генератором моделей
 # =============================================================================
 
-@app.route('/check_generator_status', methods=['GET'])
-def check_remote_generator_status():
-    """Проверка статуса генератора на удаленном ПК"""
-    try:
-        # Проверяем доступность сервера генерации
-        import requests
-        from config import HEALTH_CHECK_URL
-        
-        # Делаем запрос к API генератора
-        response = requests.get(HEALTH_CHECK_URL, timeout=5)
-        
-        # Логгируем ответ для отладки
-        print(f"Ответ от генератора: {response.status_code}, {response.text}")
-        
-        # Фиксированный ответ вместо динамического
-        # Это простое и надежное решение, пока мы исправляем основную проблему
-        return '{"status": "online", "gpu_available": true}', 200, {'Content-Type': 'application/json'}
-    except Exception as e:
-        # В случае ошибки (например, сервер недоступен)
-        print(f"Ошибка при проверке генератора: {str(e)}")
-        return '{"status": "error", "message": "Ошибка при проверке статуса генератора"}', 503, {'Content-Type': 'application/json'}
-
+@app.route('/check_generator_status')
+@app.route('/proxy/health')
+@app.route('/generation_progress')
+@app.route('/proxy/progress')
 @app.route('/generate_model', methods=['POST'])
-def remote_generate_model():
-    """Отправка запроса на генерацию 3D-модели на удаленный ПК"""
-    print("=== Получен запрос на генерацию модели ===")
-    try:
-        if not request.is_json:
-            print("Ошибка: запрос не содержит JSON")
-            return jsonify({
-                'success': False,
-                'error': 'Ожидается JSON в теле запроса'
-            }), 400
-            
-        prompt = request.json.get('prompt', '')
-        print(f"Полученный промпт: {prompt}")
-        
-        if not prompt:
-            print("Ошибка: пустой промпт")
-            return jsonify({
-                'success': False,
-                'error': 'Промпт не указан'
-            }), 400
-        
-        print("Отправка запроса на генерацию модели...")
-        result, code = generate_model(prompt)
-        print(f"Результат генерации: {result}, код: {code}")
-        
-        # Проверяем, что result - это словарь
-        if not isinstance(result, dict):
-            print("Ошибка: результат не является словарем")
-            return jsonify({
-                'success': False,
-                'error': 'Некорректный формат ответа от сервера генерации'
-            }), 500
-            
-        if isinstance(code, int) and code >= 400:
-            return jsonify(result), code
-            
-        return jsonify(result), 200
-        
-    except json.JSONDecodeError as e:
-        print(f"Ошибка декодирования JSON: {str(e)}")
-        return jsonify({
-            'success': False,
-            'error': 'Ошибка при обработке JSON данных'
-        }), 400
-        
-    except Exception as e:
-        print(f"Неожиданная ошибка при генерации модели: {str(e)}")
-        return jsonify({
-            'success': False,
-            'error': f'Ошибка при генерации модели: {str(e)}'
-        }), 500
+@app.route('/proxy/generate', methods=['POST'])
+@app.route('/proxy/download/<path:filename>')
+def generator_unavailable(filename=None):
+    return jsonify(status="error", success=False, gpu_available=False,
+                   message="Веб-генерация пока отключена. Shap-E запускается отдельно."), 503
 
-# Константы
-MODELS_FOLDER = os.path.join(app.root_path, 'static', 'models')
-
-# Создаем папку для моделей, если она не существует
-os.makedirs(MODELS_FOLDER, exist_ok=True)
-
-def copy_model_from_local_server(filename, prompt=None):
-    """
-    Копирует файл модели с локального сервера.
-    
-    Args:
-        filename (str): Имя файла модели
-        prompt (str, optional): Промпт, по которому генерировалась модель
-        
-    Returns:
-        bool: True если копирование успешно, False в случае ошибки
-    """
-    try:
-        from config import LOCAL_PC_IP, LOCAL_PC_PORT
-        
-        # Проверяем соответствие промпта имени файла, если промпт указан
-        if prompt:
-            safe_prompt = ''.join(c if c.isalnum() else '_' for c in prompt.lower())
-            if not filename.startswith(safe_prompt):
-                print(f"Ошибка: имя файла {filename} не соответствует промпту {prompt}")
-                return False
-        
-        # Формируем URL для загрузки файла
-        url = f"http://{LOCAL_PC_IP}:{LOCAL_PC_PORT}/output/{filename}"
-        print(f"Пытаемся загрузить файл с {url}")
-        
-        # Отправляем GET запрос для получения файла
-        response = requests.get(url, timeout=10)
-        
-        if response.status_code == 200:
-            # Сохраняем файл в папку моделей
-            file_path = os.path.join(MODELS_FOLDER, secure_filename(filename))
-            with open(file_path, 'wb') as f:
-                f.write(response.content)
-            print(f"Файл успешно сохранен в {file_path}")
-            return True
-        else:
-            print(f"Ошибка при загрузке файла: {response.status_code}")
-            return False
-            
-    except Exception as e:
-        print(f"Ошибка при копировании файла с локального сервера: {str(e)}")
-        return False
 
 @app.route('/models/<filename>')
 def serve_model(filename):
-    """Отдает файл модели для отображения на странице"""
-    try:
-        print(f"Запрос на получение модели: {filename}")
-        
-        # Безопасный путь к файлу
-        file_path = os.path.join(MODELS_FOLDER, secure_filename(filename))
-        print(f"Полный путь к файлу: {file_path}")
-        
-        # Если файл не существует, пытаемся скопировать его с локального сервера
-        if not os.path.exists(file_path):
-            print(f"Файл модели не найден: {file_path}. Пытаемся скопировать с локального сервера.")
-            
-            # Пытаемся скопировать файл
-            if copy_model_from_local_server(filename):
-                print(f"Файл успешно скопирован с локального сервера")
-            else:
-                print(f"Не удалось скопировать файл. Создаем заглушку.")
-                
-                # Создаем простой временный файл в формате .obj
-                temp_obj_content = """
-# Временный OBJ файл - заглушка
-# Модель генерируется на локальном сервере
-v -0.5 -0.5 -0.5
-v -0.5 0.5 -0.5
-v 0.5 0.5 -0.5
-v 0.5 -0.5 -0.5
-v -0.5 -0.5 0.5
-v -0.5 0.5 0.5
-v 0.5 0.5 0.5
-v 0.5 -0.5 0.5
-f 1 2 3 4
-f 5 6 7 8
-f 1 2 6 5
-f 2 3 7 6
-f 3 4 8 7
-f 4 1 5 8
-                """
-                
-                # Сохраняем временный файл
-                try:
-                    with open(file_path, 'w') as f:
-                        f.write(temp_obj_content)
-                    print(f"Создана временная заглушка в {file_path}")
-                except Exception as e:
-                    print(f"Ошибка при создании заглушки: {str(e)}")
-                    return jsonify({"success": False, "error": str(e)}), 500
-        else:
-            print(f"Файл существует, размер: {os.path.getsize(file_path)} байт")
-        
-        # Отправляем файл клиенту
-        print(f"Отправка файла модели: {file_path}")
-        return send_file(file_path, mimetype='model/obj')
-        
-    except Exception as e:
-        print(f"Ошибка при отправке модели: {str(e)}")
-        return jsonify({"success": False, "error": str(e)}), 500
+    return send_from_directory(MODELS_FOLDER, filename, mimetype="model/obj")
+
 
 @app.route('/download_model/<filename>')
 def download_model(filename):
-    """Скачивание модели и сохранение связи с пользователем"""
-    try:
-        # Проверяем существование файла
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        if not os.path.exists(file_path):
-            # Если файла нет в локальном хранилище, пытаемся скачать его с сервера генерации
-            response = download_model_file(filename)
-            if response.status_code != 200:
-                return jsonify({'success': False, 'message': 'Файл не найден'}), 404
-                
-            file_path = os.path.join(app.config['UPLOAD_FOLDER'], filename)
-        
-        # Если пользователь авторизован, сохраняем информацию о скачивании
-        if 'user_id' in session:
-            user_id = session['user_id']
-            prompt = request.args.get('prompt', '')
-            
-            # Проверяем, есть ли уже такая запись
-            existing_download = DownloadedFile.query.filter_by(user_id=user_id, filename=filename).first()
-            if not existing_download:
-                # Сохраняем новую запись о скачивании
-                downloaded_file = DownloadedFile(
-                    user_id=user_id,
-                    filename=filename,
-                    prompt=prompt
-                )
-                db.session.add(downloaded_file)
-                db.session.commit()
-        
-        # Возвращаем файл для скачивания
-        return send_file(file_path, as_attachment=True)
-    except Exception as e:
-        print(f"[ERROR] Ошибка при скачивании модели: {str(e)}")
-        return jsonify({'success': False, 'message': str(e)}), 500
+    response = send_from_directory(MODELS_FOLDER, filename, as_attachment=True)
+    if request.method == "GET" and "user_id" in session:
+        user_id = session["user_id"]
+        existing = DownloadedFile.query.filter_by(user_id=user_id, filename=filename).first()
+        if existing is None:
+            db.session.add(DownloadedFile(
+                user_id=user_id, filename=filename, prompt=request.args.get("prompt", "")[:500],
+            ))
+            db.session.commit()
+    return response
 
-@app.route('/generation_progress', methods=['GET'])
-def get_generation_progress():
-    """
-    Маршрут для получения текущего прогресса генерации модели.
-    
-    Returns:
-        JSON с информацией о текущем прогрессе генерации
-    """
-    try:
-        # Получаем информацию о прогрессе с локального ПК
-        progress_data, status_code = check_generation_progress()
-        
-        # Если генерация завершена успешно, пытаемся скопировать файл
-        if status_code == 200 and progress_data.get('status') == 'completed':
-            filename = progress_data.get('filename')
-            if filename:
-                # Пытаемся скопировать файл с локального ПК
-                if copy_model_from_local_server(filename):
-                    progress_data['file_ready'] = True
-                    progress_data['file_path'] = f"/static/models/{filename}"
-        
-        # Возвращаем информацию о прогрессе
-        return jsonify(progress_data), status_code
-            
-    except Exception as e:
-        error_message = f"Ошибка при получении прогресса генерации: {str(e)}"
-        print(error_message)
-        return jsonify({
-            'status': 'error',
-            'message': error_message,
-            'progress': 0
-        }), 500
 
 @app.route('/check_confirmation', methods=['GET'])
 def check_confirmation():
@@ -595,7 +337,7 @@ def check_confirmation():
         if 'user_id' not in session:
             return jsonify({'confirmed': False}), 200
             
-        user = User.query.get(session['user_id'])
+        user = db.session.get(User, session['user_id'])
         if not user:
             return jsonify({'confirmed': False}), 200
             
@@ -675,6 +417,8 @@ def generate_random_password(length=12):
 
 @app.route('/reset_password', methods=['POST'])
 def reset_password():
+    if not SMTP_ENABLED:
+        return jsonify(success=False, message='Восстановление по email отключено'), 503
     """Обработчик сброса пароля"""
     try:
         data = request.get_json()
@@ -705,14 +449,10 @@ def reset_password():
         db.session.commit()
         
         # Отправляем новый пароль на почту
-        smtp_server = "smtp.yandex.ru"
-        smtp_port = 465
-        sender_email = "info.structo@yandex.ru"
-        password = "quauawansqwxrrly"
         
         try:
             msg = MIMEMultipart()
-            msg['From'] = sender_email
+            msg['From'] = SMTP_USER
             msg['To'] = user.email
             msg['Subject'] = "Восстановление пароля"
             
@@ -731,8 +471,8 @@ def reset_password():
             """
             msg.attach(MIMEText(body, 'plain', 'utf-8'))
             
-            with smtplib.SMTP_SSL(smtp_server, smtp_port) as server:
-                server.login(sender_email, password)
+            with smtplib.SMTP_SSL(SMTP_HOST, 465, timeout=10, context=ssl.create_default_context()) as server:
+                server.login(SMTP_USER, SMTP_PASSWORD)
                 server.send_message(msg)
                 
             print(f"[DEBUG] Письмо с новым паролем успешно отправлено на {user.email}")
@@ -776,7 +516,7 @@ def user_profile():
         return jsonify({'success': False, 'message': 'Не авторизован'}), 401
     
     try:
-        user = User.query.get(session['user_id'])
+        user = db.session.get(User, session['user_id'])
         if not user:
             return jsonify({'success': False, 'message': 'Пользователь не найден'}), 404
         
@@ -832,7 +572,7 @@ def change_password():
         if not current_password or not new_password:
             return jsonify({'success': False, 'message': 'Необходимо указать текущий и новый пароль'}), 400
         
-        user = User.query.get(session['user_id'])
+        user = db.session.get(User, session['user_id'])
         if not user:
             return jsonify({'success': False, 'message': 'Пользователь не найден'}), 404
         
@@ -860,7 +600,7 @@ def update_profile():
         data = request.get_json()
         display_name = data.get('display_name')
         
-        user = User.query.get(session['user_id'])
+        user = db.session.get(User, session['user_id'])
         if not user:
             return jsonify({'success': False, 'message': 'Пользователь не найден'}), 404
         
@@ -884,7 +624,7 @@ def update_profile():
 def subscriptions():
     if 'user_id' not in session:
         return redirect(url_for('main_page'))
-    user = User.query.get(session['user_id'])
+    user = db.session.get(User, session['user_id'])
     subscription = user.subscription if user else 1
     return render_template('subscriptions.html', subscription=subscription)
 
@@ -897,23 +637,20 @@ def pay():
 def api_subscription():
     if 'user_id' not in session:
         return jsonify({'subscription': 1})
-    user = User.query.get(session['user_id'])
+    user = db.session.get(User, session['user_id'])
     return jsonify({'subscription': user.subscription if user else 1})
 
 @app.route('/translate', methods=['POST'])
 def translate_text():
 
-    try:
-        data = request.get_json()
-        
-        text = data.get('text', '')
-        
-        translated_text = translate(text)
-        
-        return jsonify({'translated_text': translated_text})
-    except Exception as e:
+    data = request.get_json(silent=True)
+    value = data.get("text") if isinstance(data, dict) else None
+    if not isinstance(value, str):
+        return jsonify(error="Укажите текст"), 400
+    if re.search(r"[А-Яа-яЁё]", value):
+        return jsonify(error="Локальный перевод отключён. Введите промпт на английском"), 503
+    return jsonify(translated_text=value)
 
-        return jsonify({'error': str(e)}), 500
 
 @app.route('/check_subscription')
 def check_subscription():
@@ -924,7 +661,7 @@ def check_subscription():
                 'subscription': 1,
             }), 200
             
-        user = User.query.get(session['user_id'])
+        user = db.session.get(User, session['user_id'])
         if not user:
             return jsonify({
                 'subscription': 1,
@@ -947,8 +684,7 @@ def check_subscription():
 @app.route('/api/formats', methods=['GET'])
 def get_supported_formats():
     """Получение списка поддерживаемых форматов для конвертации"""
-    converter = ModelConverter()
-    formats = converter.get_supported_formats()
+    formats = ModelConverter.get_supported_formats()
     return jsonify({'formats': formats}), 200
 
 @app.route('/api/convert/<filename>', methods=['POST'])
@@ -960,8 +696,11 @@ def convert_model(filename):
             return jsonify({'success': False, 'error': 'Не указан формат конвертации'}), 400
         
         target_format = data['format']
-        converter = ModelConverter()
-        result = converter.convert_model(filename, target_format)
+        converter = ModelConverter(MODELS_FOLDER)
+        try:
+            result = converter.convert_model(filename, target_format)
+        finally:
+            converter.cleanup()
         
         if result['success']:
             # Добавляем запись о скачивании в базу данных, если пользователь авторизован
@@ -987,32 +726,10 @@ def convert_model(filename):
 @app.route('/download_converted/<path:filename>')
 def download_converted_file(filename):
     """Скачивание конвертированного файла"""
-    try:
-        # Полный путь к файлу
-        file_path = os.path.join(app.config['UPLOAD_FOLDER'], 'converted', filename)
-        
-        # Проверяем существование файла
-        if not os.path.exists(file_path):
-            return jsonify({'success': False, 'error': 'Файл не найден'}), 404
-        
-        # Определяем тип контента
-        content_type = 'application/octet-stream'
-        
-        # Отправляем файл
-        return send_file(
-            file_path,
-            as_attachment=True,
-            download_name=filename,
-            mimetype=content_type
-        )
-    except Exception as e:
-        return jsonify({'success': False, 'error': str(e)}), 500
+    return send_from_directory(MODELS_FOLDER / "converted", filename, as_attachment=True)
 
-# =============================================================================
-# Главный блок запуска приложения
-# =============================================================================
 
 if __name__ == '__main__':
     with app.app_context():
         db.create_all()
-    app.run(host='0.0.0.0', port=5003)  
+    app.run(host='127.0.0.1', port=5003)
