@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from alembic import command
 from alembic.config import Config
+from alembic.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
@@ -57,6 +59,8 @@ class PostgreSQLFoundationTests(unittest.TestCase):
 
         self.addCleanup(drop_test_schema)
         config = Config(str(ROOT / "alembic.ini"))
+        head = ScriptDirectory.from_config(config).get_current_head()
+        self.assertIsNotNone(head)
         with patch.dict(os.environ, {
             "STRUCTO_DATABASE_URL": os.environ["STRUCTO_TEST_DATABASE_URL"],
             "PGOPTIONS": f"-c search_path={schema}",
@@ -68,9 +72,18 @@ class PostgreSQLFoundationTests(unittest.TestCase):
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             self.verify_app(module)
+            with module.app.app_context():
+                previous_namespace = db.session.get(ArtifactNamespace, 1).token
             command.downgrade(config, "base")
             with engine.connect() as connection:
                 self.assertEqual(inspect(connection).get_table_names(schema=schema), ["alembic_version"])
+            command.upgrade(config, "head")
+            command.check(config)
+            with module.app.app_context(), db.engine.connect() as connection:
+                self.assertEqual(MigrationContext.configure(connection).get_current_revision(), head)
+                self.assertEqual(User.query.count(), 0)
+                self.assertNotEqual(db.session.get(ArtifactNamespace, 1).token, previous_namespace)
+                self.addCleanup(db.engine.dispose)
 
     def verify_app(self, module):
         application = module.app

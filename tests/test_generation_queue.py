@@ -1,6 +1,8 @@
 import importlib.util
 import os
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
@@ -21,7 +23,7 @@ from werkzeug.serving import make_server
 from generation_artifacts import MAX_OBJ_BYTES
 from generation_queue import MAX_ATTEMPTS, filename
 from generation_worker import WorkerAPI, poll
-from structo_db import ArtifactNamespace, User, db, postgres_url
+from structo_db import ArtifactNamespace, AuditEvent, GenerationError, User, db, postgres_url
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +58,7 @@ class GenerationQueueTests(unittest.TestCase):
         environment = patch.dict(os.environ, {
             "STRUCTO_DATABASE_URL": os.environ["STRUCTO_TEST_DATABASE_URL"],
             "PGOPTIONS": f"-c search_path={schema}",
+            "STRUCTO_SECURE_COOKIES": "",
             "STRUCTO_WORKER_TOKEN": self.worker_token,
         })
         environment.start()
@@ -121,6 +124,103 @@ class GenerationQueueTests(unittest.TestCase):
 
     def complete(self, job, content=OBJ):
         return self.worker_post("complete", job, data=content, content_type="model/obj")
+
+    def start_loopback_server(self):
+        server = make_server("127.0.0.1", 0, self.app, threaded=True,
+                             request_handler=self.request_handler)
+        self.addCleanup(server.server_close)
+        server_thread = Thread(target=server.serve_forever)
+        server_thread.start()
+        self.addCleanup(server_thread.join)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_worker_failure_through_crm_retry_to_private_artifact(self):
+        runner = self.app.test_cli_runner()
+        result = runner.invoke(args=["bootstrap-admin", "--username", "demo-admin",
+                                     "--email", "demo-admin@example.invalid"],
+                               input=f"{self.password}\n{self.password}\n")
+        self.assertEqual(result.exit_code, 0, "Synthetic administrator bootstrap failed.")
+        admin = self.sign_in("demo-admin")
+        other = self.sign_in("demo-other")
+        anonymous = self.app.test_client()
+        job = self.submit()
+        status_url = job["status_url"]
+        job_id = job["job_id"]
+        detail_url = f"/admin/jobs/{job_id}"
+        retry_url = detail_url + "/retry"
+        artifact_name = filename(UUID(job_id))
+        port = self.start_loopback_server().server_port
+        worker = WorkerAPI(port, self.worker_token)
+        self.assertEqual(WorkerAPI(port, token_hex(32)).post("/worker/claim")[0], 401)
+        self.assertEqual(anonymous.get(status_url).status_code, 401)
+        self.assertEqual(other.get(status_url).status_code, 404)
+
+        def fail_generation(prompt, steps, seed, target, device):
+            raise RuntimeError("Intentional synthetic generation failure.")
+
+        def generate_triangle(prompt, steps, seed, target, device):
+            target.write_bytes(OBJ)
+
+        with TemporaryDirectory() as staging, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            for attempt in range(1, MAX_ATTEMPTS + 1):
+                self.assertEqual(poll(worker, fail_generation, "fake", staging, once=True), 1)
+                progress = self.owner.get(status_url).json
+                expected = "failed" if attempt == MAX_ATTEMPTS else "queued"
+                self.assertEqual((progress["status"], progress["attempts"]), (expected, attempt))
+                self.assertNotIn("download_url", progress)
+
+            self.assertEqual(worker.post("/worker/claim")[0], 204)
+            self.assertEqual(self.owner.get(f"/models/{artifact_name}").status_code, 404)
+            self.assertEqual(list(self.app.config["ARTIFACT_ROOT"].rglob("*.obj")), [])
+            self.assertEqual(other.get(detail_url).status_code, 403)
+            self.assertEqual(anonymous.get(detail_url).status_code, 401)
+            self.assertEqual(other.post(retry_url, data={
+                "csrf_token": other.get_cookie("structo_csrf").value,
+            }).status_code, 403)
+            failed = admin.get(detail_url)
+            self.assertEqual(failed.status_code, 200)
+            self.assertIn(b"<dt>Status</dt><dd>Failed</dd>", failed.data)
+            self.assertIn(b"Retry job", failed.data)
+
+            retried = admin.post(retry_url, data={"csrf_token": admin.get_cookie("structo_csrf").value})
+            self.assertEqual(retried.status_code, 303)
+            self.assertEqual(retried.headers["Location"], detail_url)
+            progress = self.owner.get(status_url).json
+            self.assertEqual((progress["status"], progress["attempts"]), ("queued", 0))
+            self.assertEqual(poll(worker, generate_triangle, "fake", staging, once=True), 0)
+            self.assertEqual(list(Path(staging).iterdir()), [])
+
+        with self.app.app_context():
+            db.engine.dispose()
+            errors = GenerationError.query.filter_by(job_id=UUID(job_id)).all()
+            self.assertEqual([error.code for error in errors], ["worker_failed"] * MAX_ATTEMPTS)
+            audit = AuditEvent.query.filter_by(action="crm_job_retried", target_id=job_id).one()
+            self.assertEqual(db.session.get(User, audit.user_id).role, "admin")
+            self.assertEqual(audit.details, {"previous_attempts": MAX_ATTEMPTS, "last_error": "worker_failed"})
+
+        result = self.owner.get(status_url).json
+        self.assertEqual((result["job_id"], result["status"], result["attempts"]), (job_id, "succeeded", 1))
+        self.assertEqual(result["filename"], artifact_name)
+        for key in ("model_url", "download_url"):
+            self.assertEqual(anonymous.get(result[key]).status_code, 401)
+            self.assertEqual(other.get(result[key]).status_code, 404)
+            with self.owner.get(result[key]) as artifact:
+                self.assertEqual((artifact.status_code, artifact.data), (200, OBJ))
+                self.assertEqual(artifact.headers["Cache-Control"], "no-store")
+        self.assertEqual(other.get(status_url).status_code, 404)
+        self.assertEqual(other.get("/user_models").json["models"], [])
+        self.assertEqual(self.owner.get(f"/static/models/{artifact_name}").status_code, 404)
+
+        succeeded = admin.get(detail_url)
+        self.assertEqual(succeeded.status_code, 200)
+        self.assertIn(b"<dt>Status</dt><dd>Succeeded</dd>", succeeded.data)
+        dashboard = admin.get("/admin/dashboard")
+        self.assertEqual(dashboard.status_code, 200)
+        self.assertIn(b"<dt>Succeeded</dt><dd>1</dd>", dashboard.data)
+        journal = admin.get("/admin/errors", query_string={"job": job_id, "code": "worker_failed"})
+        self.assertEqual(journal.status_code, 200)
+        self.assertEqual(journal.data.count(f'href="{detail_url}"'.encode()), MAX_ATTEMPTS)
 
     def test_concurrent_claim_assigns_only_one_job(self):
         first, second = self.submit(), self.submit()
@@ -255,13 +355,7 @@ class GenerationQueueTests(unittest.TestCase):
         except ImportError:
             self.skipTest("Install Playwright in the web environment for the fake-worker browser check.")
 
-        server = make_server("127.0.0.1", 0, self.app, threaded=True,
-                             request_handler=self.request_handler)
-        self.addCleanup(server.server_close)
-        server_thread = Thread(target=server.serve_forever)
-        server_thread.start()
-        self.addCleanup(server_thread.join)
-        self.addCleanup(server.shutdown)
+        server = self.start_loopback_server()
         origin = f"http://127.0.0.1:{server.server_port}"
         release = Event()
 
