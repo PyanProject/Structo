@@ -1,0 +1,57 @@
+{% extends 'crm/base.html' %}
+{% from 'crm/forms.html' import timestamp %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+    <h1>Dashboard</h1>
+    <section aria-labelledby="job-metrics">
+        <h2 id="job-metrics">Generation jobs</h2>
+        {% if not metrics.total %}<p>No generation jobs yet.</p>{% endif %}
+        <dl class="metric-grid">
+            <div><dt>Total jobs</dt><dd>{{ metrics.total }}</dd></div>
+            <div><dt>Queued</dt><dd>{{ metrics.queued }}</dd></div>
+            <div><dt>Running</dt><dd>{{ metrics.running }}</dd></div>
+            <div><dt>Succeeded</dt><dd>{{ metrics.succeeded }}</dd></div>
+            <div><dt>Failed</dt><dd>{{ metrics.failed }}</dd></div>
+        </dl>
+        <dl class="metric-grid">
+            <div>
+                <dt>Success rate</dt>
+                {% if success_rate is not none %}
+                    <dd>{{ '%.1f' | format(success_rate) }}%</dd>
+                    <dd class="metric-detail">{{ metrics.succeeded }} of {{ metrics.succeeded + metrics.failed }} completed jobs</dd>
+                {% else %}
+                    <dd class="metric-detail">No completed jobs yet.</dd>
+                {% endif %}
+            </div>
+            <div>
+                <dt>Average queue time</dt>
+                {% if metrics.queue_samples %}
+                    <dd>{{ '%.1f' | format(metrics.queue_seconds) }} s</dd>
+                    <dd class="metric-detail">Submission to first claim · {{ metrics.queue_samples }} measured</dd>
+                {% else %}
+                    <dd class="metric-detail">No queue timing recorded.</dd>
+                {% endif %}
+            </div>
+            <div>
+                <dt>Average wall time</dt>
+                {% if metrics.wall_samples %}
+                    <dd>{{ '%.1f' | format(metrics.wall_seconds) }} s</dd>
+                    <dd class="metric-detail">Submission to final outcome, including retries · {{ metrics.wall_samples }} measured</dd>
+                {% else %}
+                    <dd class="metric-detail">No wall timing recorded.</dd>
+                {% endif %}
+            </div>
+        </dl>
+        <a href="{{ url_for('crm.jobs') }}">View generation jobs</a>
+    </section>
+    <section aria-labelledby="worker-status">
+        <h2 id="worker-status">Worker heartbeat</h2>
+        {% if metrics.last_seen is not none %}
+            <p><strong>{{ 'Recently seen' if recent else 'Stale' }}</strong> · Last contact {{ timestamp(metrics.last_seen) }}</p>
+            <p>Contact becomes stale after {{ stale_seconds }} seconds.</p>
+        {% else %}
+            <p>No worker contact recorded.</p>
+        {% endif %}
+        <a href="{{ url_for('crm.errors') }}">View error journal</a>
+    </section>
+{% endblock %}

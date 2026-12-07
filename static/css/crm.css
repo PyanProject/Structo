@@ -30,3 +30,21 @@ input, textarea, select { border: 1px solid #8e87a1; }
 input, textarea { width: min(100%, 36rem); }
 button { color: white; background: #5038ab; border: 1px solid #5038ab; cursor: pointer; }
 :focus-visible { outline: 2px solid #5038ab; outline-offset: 3px; }
+[aria-current="page"] { font-weight: 700; }
+.metric-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+    padding: 0;
+    border: 0;
+}
+.metric-grid > div { background: #f7f6fc; padding: .8rem; border-radius: .4rem; }
+.metric-grid dd { font-size: 1.4rem; }
+.metric-grid .metric-detail { color: #514a64; font-size: .9rem; }
+.journal-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: .75rem 1rem;
+    margin-bottom: 1rem;
+}
+.journal-filters label { display: block; margin-bottom: .2rem; }
+.journal-filters input { width: min(100%, 24rem); }

@@ -457,6 +457,7 @@ def generation_progress(job_id):
 @app.post("/worker/claim")
 def worker_claim():
     job = queue.claim()
+    queue.record_worker_contact(queue.database_time())
     if job is None:
         db.session.commit()
         return "", 204
@@ -485,6 +486,7 @@ def worker_heartbeat(job_id):
     now = queue.database_time()
     require_live_attempt(job, now)
     job.lease_expires_at = now + queue.LEASE
+    queue.record_worker_contact(now)
     db.session.commit()
     return "", 204
 
@@ -495,6 +497,7 @@ def worker_fail(job_id):
     now = queue.database_time()
     require_live_attempt(job, now)
     queue.retry_or_fail(job, now)
+    queue.record_worker_contact(now)
     db.session.commit()
     return "", 204
 
@@ -524,10 +527,13 @@ def worker_complete(job_id):
             stream.flush()
             os.fsync(stream.fileno())
             stream.close()
-            require_live_attempt(job, queue.database_time())
+            now = queue.database_time()
+            require_live_attempt(job, now)
             staged.replace(path)
             job.state = "succeeded"
             job.lease_expires_at = None
+            job.finished_at = now
+            queue.record_worker_contact(now)
             db.session.commit()
         finally:
             stream.close()

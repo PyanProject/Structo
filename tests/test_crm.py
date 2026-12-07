@@ -2,8 +2,10 @@ import importlib.util
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 from secrets import token_hex
+from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest.mock import patch
 from uuid import UUID, uuid4
@@ -15,11 +17,14 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from werkzeug.security import generate_password_hash
 
-from generation_queue import MAX_ATTEMPTS
-from structo_db import AuditEvent, CustomerNote, GenerationJob, SupportTicket, User, db, postgres_url
+from generation_queue import MAX_ATTEMPTS, database_time
+from structo_db import (
+    AuditEvent, CustomerNote, GenerationError, GenerationJob, SupportTicket, User, WorkerHeartbeat, db, postgres_url,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
+OBJ = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
 
 
 @unittest.skipUnless(os.environ.get("STRUCTO_TEST_DATABASE_URL"), "Set STRUCTO_TEST_DATABASE_URL for PostgreSQL 17 tests")
@@ -62,7 +67,9 @@ class CRMTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         self.app = module.app
-        self.app.config["TESTING"] = True
+        artifacts = TemporaryDirectory()
+        self.addCleanup(artifacts.cleanup)
+        self.app.config.update(TESTING=True, ARTIFACT_ROOT=Path(artifacts.name).resolve())
         self.password = token_hex(16)
         with self.app.app_context():
             self.addCleanup(db.engine.dispose)
@@ -91,17 +98,168 @@ class CRMTests(unittest.TestCase):
         client = client or self.admin
         return client.post(path, data={"csrf_token": client.get_cookie("structo_csrf").value, **data})
 
-    def worker_post(self, path, lease=None):
+    def worker_post(self, path, lease=None, **kwargs):
         headers = {"Authorization": f"Bearer {self.worker_token}"}
         if lease is not None:
             headers["X-Structo-Lease"] = lease
-        return self.app.test_client().post(f"/worker/{path}", headers=headers)
+        return self.app.test_client().post(f"/worker/{path}", headers=headers, **kwargs)
 
     def submit_job(self):
         response = self.member.post("/generate_model", json={"prompt": "Synthetic blue cube"},
                                     headers={"X-CSRF-Token": self.member.get_cookie("structo_csrf").value})
         self.assertEqual(response.status_code, 202)
         return response.json["job_id"]
+
+    def test_dashboard_aggregates_real_rows_and_omits_unknown_timings(self):
+        empty = self.admin.get("/admin/")
+        self.assertEqual(empty.status_code, 200)
+        for message in (b"No generation jobs yet.", b"No completed jobs yet.", b"No queue timing recorded.",
+                        b"No wall timing recorded.", b"No worker contact recorded."):
+            self.assertIn(message, empty.data)
+
+        with self.app.app_context():
+            created = database_time() - timedelta(seconds=100)
+            db.session.add_all([
+                GenerationJob(owner_id=self.member_id, prompt="Synthetic", state="succeeded", lease_token=uuid4(),
+                              created_at=created, first_started_at=created + timedelta(seconds=10),
+                              finished_at=created + timedelta(seconds=60)),
+                GenerationJob(owner_id=self.member_id, prompt="Synthetic", state="succeeded", lease_token=uuid4(),
+                              created_at=created),
+                GenerationJob(owner_id=self.member_id, prompt="Synthetic", state="failed", created_at=created,
+                              first_started_at=created + timedelta(seconds=20),
+                              finished_at=created + timedelta(seconds=90)),
+                GenerationJob(owner_id=self.member_id, prompt="Synthetic", state="running", lease_token=uuid4(),
+                              attempts=MAX_ATTEMPTS, lease_expires_at=created + timedelta(seconds=90),
+                              created_at=created, first_started_at=created + timedelta(seconds=30)),
+                GenerationJob(owner_id=self.member_id, prompt="Synthetic", created_at=created),
+            ])
+            db.session.commit()
+
+        response = self.admin.get("/admin/dashboard")
+        self.assertEqual(response.status_code, 200)
+        for metric in (b"Total jobs</dt><dd>5", b"Queued</dt><dd>1", b"Running</dt><dd>0",
+                       b"Succeeded</dt><dd>2", b"Failed</dt><dd>2", b"50.0%", b"2 of 4 completed jobs",
+                       b"20.0 s", b"80.0 s"):
+            self.assertIn(metric, response.data)
+        self.assertEqual(response.data.count(b"3 measured"), 2)
+        with self.app.app_context():
+            self.assertEqual(GenerationJob.query.filter_by(state="running").count(), 1)
+
+    def test_worker_contact_and_timing_are_recorded_by_authenticated_requests(self):
+        self.assertEqual(self.app.test_client().post("/worker/claim").status_code, 401)
+        with self.app.app_context():
+            self.assertIsNone(db.session.get(WorkerHeartbeat, 1))
+        self.assertEqual(self.worker_post("claim").status_code, 204)
+        self.assertIn(b"Recently seen", self.admin.get("/admin/dashboard").data)
+        with self.app.app_context():
+            heartbeat = db.session.get(WorkerHeartbeat, 1)
+            heartbeat.last_seen_at = database_time() - timedelta(seconds=61)
+            db.session.commit()
+        self.assertIn(b"Stale", self.admin.get("/admin/dashboard").data)
+
+        job_id = self.submit_job()
+        claim = self.worker_post("claim").json
+        path = f"jobs/{job_id}"
+        self.assertIn(b"Running</dt><dd>1", self.admin.get("/admin/dashboard").data)
+        with self.app.app_context():
+            job = db.session.get(GenerationJob, UUID(job_id))
+            started = job.first_started_at
+            seen = db.session.get(WorkerHeartbeat, 1).last_seen_at
+            self.assertGreaterEqual(started, job.created_at)
+        self.assertEqual(self.worker_post(path + "/heartbeat", str(uuid4())).status_code, 409)
+        with self.app.app_context():
+            self.assertEqual(db.session.get(WorkerHeartbeat, 1).last_seen_at, seen)
+        self.assertEqual(self.worker_post(path + "/heartbeat", claim["lease_token"]).status_code, 204)
+        with self.app.app_context():
+            self.assertGreater(db.session.get(WorkerHeartbeat, 1).last_seen_at, seen)
+        self.assertEqual(self.worker_post(path + "/fail", claim["lease_token"]).status_code, 204)
+        replacement = self.worker_post("claim").json
+        self.assertEqual(replacement["job_id"], job_id)
+        self.assertEqual(self.worker_post(path + "/complete", replacement["lease_token"],
+                                         data=OBJ, content_type="model/obj").status_code, 204)
+        with self.app.app_context():
+            job = db.session.get(GenerationJob, UUID(job_id))
+            self.assertEqual(job.first_started_at, started)
+            self.assertGreater(job.finished_at, started)
+        self.assertIn(b"100.0%", self.admin.get("/admin/dashboard").data)
+
+    def test_monitoring_migration_preserves_known_errors_without_inventing_legacy_timings(self):
+        config = Config(str(ROOT / "alembic.ini"))
+        command.downgrade(config, "20261207_03")
+        known_error, unknown_history = uuid4(), uuid4()
+        with self.app.app_context(), db.engine.begin() as connection:
+            connection.execute(text(
+                "INSERT INTO generation_job (id, owner_id, prompt, last_error, last_error_at) VALUES "
+                "(:known_error, :owner, 'Synthetic', 'worker_failed', now()), "
+                "(:unknown_history, :owner, 'Synthetic', NULL, NULL)"
+            ), {"known_error": known_error, "unknown_history": unknown_history, "owner": self.member_id})
+        command.upgrade(config, "head")
+        with self.app.app_context():
+            entry = GenerationError.query.one()
+            self.assertEqual((entry.job_id, entry.code, entry.occurred_at),
+                             (known_error, "worker_failed", db.session.get(GenerationJob, known_error).last_error_at))
+            self.assertTrue(all(job.finished_at is None for job in GenerationJob.query.all()))
+        for _ in range(2):
+            claim = self.worker_post("claim").json
+            self.assertEqual(self.worker_post(f"jobs/{claim['job_id']}/complete", claim["lease_token"],
+                                             data=OBJ, content_type="model/obj").status_code, 204)
+        with self.app.app_context():
+            for job in GenerationJob.query.all():
+                self.assertIsNone(job.first_started_at)
+                self.assertIsNotNone(job.finished_at)
+
+    def test_error_journal_preserves_attempts_and_filters_persisted_and_elapsed_leases(self):
+        journal = "/admin/errors"
+        self.assertIn(b"No generation errors recorded.", self.admin.get(journal).data)
+        job_id = self.submit_job()
+        job_link = f"/admin/jobs/{job_id}".encode()
+        for _ in range(MAX_ATTEMPTS - 1):
+            claim = self.worker_post("claim").json
+            self.assertEqual(self.worker_post(f"jobs/{job_id}/fail", claim["lease_token"]).status_code, 204)
+        claim = self.worker_post("claim").json
+        with self.app.app_context():
+            job = db.session.get(GenerationJob, UUID(job_id))
+            job.lease_expires_at = database_time() - timedelta(seconds=1)
+            db.session.commit()
+            lease_expired_at = job.lease_expires_at
+        self.assertEqual(self.admin.get(journal).data.count(job_link), MAX_ATTEMPTS)
+        self.assertEqual(self.admin.get(journal, query_string={"code": "lease_expired", "job": job_id})
+                         .data.count(job_link), 1)
+        self.assertEqual(self.worker_post("claim").status_code, 204)
+        self.assertEqual(self.admin.get(journal).data.count(job_link), MAX_ATTEMPTS)
+        self.assertEqual(self.post_form(f"/admin/jobs/{job_id}/retry").status_code, 303)
+        with self.app.app_context():
+            job = db.session.get(GenerationJob, UUID(job_id))
+            self.assertIsNone(job.finished_at)
+            self.assertEqual(GenerationError.query.filter_by(code="lease_expired").one().occurred_at, lease_expired_at)
+            older = GenerationError.query.filter_by(code="worker_failed").order_by(GenerationError.id).first()
+            older.occurred_at = database_time() - timedelta(days=2)
+            db.session.commit()
+        filters = {"code": "worker_failed", "period": "24h", "job": job_id}
+        filtered = self.admin.get(journal, query_string=filters)
+        self.assertEqual(filtered.status_code, 200)
+        self.assertEqual(filtered.data.count(job_link), 1)
+        self.assertNotIn(claim["lease_token"].encode(), filtered.data)
+        self.assertNotIn(b"Synthetic blue cube", filtered.data)
+        self.assertEqual(self.admin.get(journal, query_string={**filters, "period": "7d"})
+                         .data.count(job_link), 2)
+        self.assertIn(b"No generation errors match these filters.",
+                      self.admin.get(journal, query_string={**filters, "job": str(uuid4())}).data)
+        for invalid in ({"code": "invalid"}, {"period": "invalid"}, {"job": "invalid"}):
+            self.assertEqual(self.admin.get(journal, query_string=invalid).status_code, 400)
+
+        with self.app.app_context():
+            now = database_time()
+            db.session.add_all(GenerationError(job_id=UUID(job_id), code="worker_failed", occurred_at=now)
+                               for _ in range(30))
+            db.session.commit()
+        first = self.admin.get(journal, query_string=filters)
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.data.count(job_link), 30)
+        self.assertIn(b"page=2&amp;code=worker_failed&amp;period=24h", first.data)
+        second = self.admin.get(journal, query_string={**filters, "page": 2})
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.data.count(job_link), 1)
 
     def test_member_denied_on_every_crm_read_and_mutation(self):
         job_id = self.submit_job()
@@ -114,7 +272,8 @@ class CRMTests(unittest.TestCase):
             db.session.commit()
 
         anonymous = self.app.test_client()
-        for path in ("/admin/", "/admin/users", self.user_path, "/admin/jobs", f"/admin/jobs/{job_id}"):
+        for path in ("/admin/", "/admin/dashboard", "/admin/errors", "/admin/errors?code=worker_failed",
+                     "/admin/users", self.user_path, "/admin/jobs", f"/admin/jobs/{job_id}"):
             with self.subTest(path=path):
                 self.assertEqual(self.member.get(path).status_code, 403)
                 self.assertEqual(anonymous.get(path).status_code, 401)
@@ -129,7 +288,7 @@ class CRMTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.post_form(path, self.member, **data).status_code, 403)
                 self.assertEqual(self.post_form(path, anonymous, **data).status_code, 401)
-        self.assertTrue(b"/admin/users" not in self.member.get("/account").data, "Member account links to CRM.")
+        self.assertNotIn(b"/admin/dashboard", self.member.get("/account").data, "Member account links to CRM.")
         with self.app.app_context():
             self.assertEqual(db.session.get(User, self.member_id).subscription, 1)
             self.assertEqual(db.session.get(SupportTicket, ticket_id).status, "open")
@@ -157,7 +316,7 @@ class CRMTests(unittest.TestCase):
         self.assertEqual(self.post_form(path, body="Synthetic note").status_code, 403)
 
     def test_customer_changes_are_persisted_and_audited(self):
-        self.assertTrue(b"/admin/users" in self.admin.get("/account").data, "Admin account is missing the CRM link.")
+        self.assertIn(b"/admin/dashboard", self.admin.get("/account").data, "Admin account is missing the CRM link.")
         self.assertTrue(self.user_path.encode() in self.admin.get("/admin/users").data, "User list is missing the customer.")
         self.assertEqual(self.post_form(f"{self.user_path}/tariff", tariff="missing").status_code, 400)
         self.assertEqual(self.post_form(f"{self.user_path}/tariff", tariff="pro").status_code, 303)

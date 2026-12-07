@@ -3,8 +3,9 @@ from datetime import timedelta
 from uuid import uuid4
 
 from sqlalchemy import case, func, select, update
+from sqlalchemy.dialects.postgresql import insert
 
-from structo_db import GenerationJob as Job, db
+from structo_db import GenerationError, GenerationJob as Job, WorkerHeartbeat, db
 
 
 LEASE = timedelta(seconds=60)
@@ -14,16 +15,25 @@ LEASE_EXPIRED = "lease_expired"
 WORKER_FAILED = "worker_failed"
 
 
+def expired_lease(now):
+    return (Job.state == "running") & (Job.lease_expires_at <= now)
+
+
 def expire_leases(*scope):
-    return db.session.execute(
+    expired = db.session.execute(
         update(Job)
-        .where(Job.state == "running", Job.lease_expires_at <= func.clock_timestamp(), *scope)
+        .where(expired_lease(func.clock_timestamp()), *scope)
         .values(
             state=case((Job.attempts >= MAX_ATTEMPTS, "failed"), else_="queued"),
+            finished_at=case((Job.attempts >= MAX_ATTEMPTS, Job.lease_expires_at)),
+            last_error=LEASE_EXPIRED, last_error_at=Job.lease_expires_at,
             lease_token=None, lease_expires_at=None,
-            last_error=LEASE_EXPIRED, last_error_at=func.clock_timestamp(),
         )
-    ).rowcount
+        .returning(Job.id, Job.last_error_at)
+    ).all()
+    for job_id, occurred_at in expired:
+        db.session.add(GenerationError(job_id=job_id, code=LEASE_EXPIRED, occurred_at=occurred_at))
+    return len(expired)
 
 
 def claim():
@@ -38,16 +48,27 @@ def claim():
         .order_by(Job.created_at, Job.id).limit(1).with_for_update()
     )
     if job is not None:
-        expires_at = database_time() + LEASE
+        now = database_time()
+        if job.first_claim_pending:
+            job.first_claim_pending = False
+            job.first_started_at = now
         job.state = "running"
         job.attempts += 1
         job.lease_token = uuid4()
-        job.lease_expires_at = expires_at
+        job.lease_expires_at = now + LEASE
     return job
 
 
 def database_time():
     return db.session.scalar(select(func.clock_timestamp()))
+
+
+def record_worker_contact(now):
+    heartbeat = insert(WorkerHeartbeat).values(id=1, last_seen_at=now)
+    db.session.execute(heartbeat.on_conflict_do_update(
+        index_elements=[WorkerHeartbeat.id],
+        set_={"last_seen_at": func.greatest(WorkerHeartbeat.last_seen_at, heartbeat.excluded.last_seen_at)},
+    ))
 
 
 def lock_attempt(job_id, token):
@@ -62,10 +83,12 @@ def live(job, now):
 
 def retry_or_fail(job, now):
     job.state = "failed" if job.attempts == MAX_ATTEMPTS else "queued"
+    job.finished_at = now if job.state == "failed" else None
     job.lease_token = None
     job.lease_expires_at = None
     job.last_error = WORKER_FAILED
     job.last_error_at = now
+    db.session.add(GenerationError(job_id=job.id, code=WORKER_FAILED, occurred_at=now))
 
 
 def filename(job_id):

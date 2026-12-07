@@ -117,6 +117,9 @@ class GenerationJob(db.Model):
     last_error = db.Column(db.String(20))
     last_error_at = db.Column(db.DateTime(timezone=True))
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
+    first_claim_pending = db.Column(db.Boolean, nullable=False, server_default=db.true())
+    first_started_at = db.Column(db.DateTime(timezone=True))
+    finished_at = db.Column(db.DateTime(timezone=True))
 
     __table_args__ = (
         db.CheckConstraint("state IN ('queued', 'running', 'succeeded', 'failed')", name="generation_job_state"),
@@ -130,3 +133,19 @@ class GenerationJob(db.Model):
         db.Index("generation_job_single_running", "state", unique=True,
                  postgresql_where=db.text("state = 'running'"), sqlite_where=db.text("state = 'running'")),
     )
+
+
+class WorkerHeartbeat(db.Model):
+    id = db.Column(db.Integer, primary_key=True, autoincrement=False)
+    last_seen_at = db.Column(db.DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (db.CheckConstraint("id = 1", name="worker_heartbeat_singleton"),)
+
+
+class GenerationError(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    job_id = db.Column(db.Uuid, db.ForeignKey("generation_job.id"), nullable=False)
+    code = db.Column(db.String(20), nullable=False)
+    occurred_at = db.Column(db.DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (db.Index("generation_error_order", "occurred_at", "job_id", "id"),)

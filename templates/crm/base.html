@@ -9,9 +9,11 @@
 <body>
     <header>
         <nav aria-label="CRM">
-            <a href="{{ url_for('crm.users') }}"><strong>Structo CRM</strong></a>
+            <a href="{{ url_for('crm.dashboard') }}"><strong>Structo CRM</strong></a>
+            <a href="{{ url_for('crm.dashboard') }}"{% if request.endpoint == 'crm.dashboard' %} aria-current="page"{% endif %}>Dashboard</a>
             <a href="{{ url_for('crm.users') }}">Users</a>
             <a href="{{ url_for('crm.jobs') }}">Generation jobs</a>
+            <a href="{{ url_for('crm.errors') }}"{% if request.endpoint == 'crm.errors' %} aria-current="page"{% endif %}>Error journal</a>
             <a href="{{ url_for('account') }}">Account</a>
         </nav>
     </header>

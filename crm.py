@@ -1,9 +1,16 @@
 """Administrator CRM routes. The application request guard authenticates the blueprint."""
 
+from datetime import timedelta
+from uuid import UUID
+
 from flask import Blueprint, abort, g, redirect, render_template, request, url_for
+from sqlalchemy import case, func, literal, null, union_all
 
 import generation_queue as queue
-from structo_db import AuditEvent, CustomerNote, GenerationJob, Subscription, SupportTicket, Tariff, User, db
+from structo_db import (
+    AuditEvent, CustomerNote, GenerationError, GenerationJob, Subscription, SupportTicket, Tariff, User,
+    WorkerHeartbeat, db,
+)
 
 
 crm = Blueprint("crm", __name__, url_prefix="/admin")
@@ -11,6 +18,8 @@ ERROR_DETAILS = {
     queue.LEASE_EXPIRED: "The worker lease expired before the attempt reported a result.",
     queue.WORKER_FAILED: "The worker reported a generation or result validation failure.",
 }
+ERROR_PERIODS = {"24h": timedelta(hours=24), "7d": timedelta(days=7)}
+JOB_STATES = ("queued", "running", "succeeded", "failed")
 
 
 def audit(action, target_type, target_id, **details):
@@ -35,6 +44,80 @@ def user_redirect(user_id):
 
 
 @crm.get("/")
+@crm.get("/dashboard")
+def dashboard():
+    now = func.statement_timestamp()
+    expired = queue.expired_lease(now)
+    state = case(
+        (expired & (GenerationJob.attempts >= queue.MAX_ATTEMPTS), "failed"),
+        (expired, "queued"),
+        else_=GenerationJob.state,
+    )
+    finished_at = case(
+        (expired & (GenerationJob.attempts >= queue.MAX_ATTEMPTS), GenerationJob.lease_expires_at),
+        else_=GenerationJob.finished_at,
+    )
+    queue_seconds = func.extract("epoch", GenerationJob.first_started_at - GenerationJob.created_at)
+    wall_seconds = func.extract("epoch", finished_at - GenerationJob.created_at)
+    terminal = state.in_(("succeeded", "failed"))
+    metrics = db.session.execute(db.select(
+        func.count().label("total"),
+        *(func.count().filter(state == value).label(value) for value in JOB_STATES),
+        func.avg(queue_seconds).label("queue_seconds"),
+        func.count(queue_seconds).label("queue_samples"),
+        func.avg(wall_seconds).filter(terminal).label("wall_seconds"),
+        func.count(wall_seconds).filter(terminal).label("wall_samples"),
+        db.select(WorkerHeartbeat.last_seen_at).where(WorkerHeartbeat.id == 1).scalar_subquery().label("last_seen"),
+        now.label("as_of"),
+    ).select_from(GenerationJob)).one()
+    completed = metrics.succeeded + metrics.failed
+    success_rate = 100 * metrics.succeeded / completed if completed else None
+    recent = metrics.last_seen is not None and metrics.as_of - metrics.last_seen < queue.LEASE
+    return render_template("crm/dashboard.html", metrics=metrics, success_rate=success_rate,
+                           recent=recent, stale_seconds=int(queue.LEASE.total_seconds()))
+
+
+@crm.get("/errors")
+def errors():
+    code = request.args.get("code", "")
+    period = request.args.get("period", "")
+    job = request.args.get("job", "").strip()
+    if (code and code not in ERROR_DETAILS) or (period and period not in ERROR_PERIODS):
+        abort(400, description="Select a valid error type and time range.")
+    try:
+        job_id = UUID(job) if job else None
+    except ValueError:
+        abort(400, description="Enter a valid job ID.")
+    page = request.args.get("page", 1, type=int)
+    if not 1 <= page <= 2**31 - 1:
+        abort(404)
+
+    now = func.statement_timestamp()
+    # Show elapsed leases even when no worker is polling. Reaping them replaces
+    # this row with a persisted event in the same transaction as the job update.
+    entries = union_all(
+        db.select(GenerationError.id, GenerationError.job_id, GenerationError.code, GenerationError.occurred_at),
+        db.select(null(), GenerationJob.id, literal(queue.LEASE_EXPIRED), GenerationJob.lease_expires_at)
+        .where(queue.expired_lease(now)),
+    ).subquery()
+    query = db.select(entries.c.job_id, entries.c.code, entries.c.occurred_at)
+    if code:
+        query = query.where(entries.c.code == code)
+    if period:
+        query = query.where(entries.c.occurred_at >= now - ERROR_PERIODS[period])
+    if job_id is not None:
+        query = query.where(entries.c.job_id == job_id)
+    per_page = 30
+    rows = db.session.execute(query.order_by(
+        entries.c.occurred_at.desc(), entries.c.job_id.desc(), entries.c.id.desc(),
+    ).offset((page - 1) * per_page).limit(per_page + 1)).all()
+    if not rows and page > 1:
+        abort(404)
+    return render_template("crm/errors.html", entries=rows[:per_page], details=ERROR_DETAILS,
+                           filters={"code": code, "period": period, "job": str(job_id) if job_id else ""},
+                           page=page, has_next=len(rows) > per_page)
+
+
 @crm.get("/users")
 def users():
     page = db.paginate(db.select(User).order_by(User.id), per_page=30)
@@ -147,5 +230,6 @@ def retry_job(job_id):
     audit("crm_job_retried", "generation_job", job.id, previous_attempts=job.attempts, last_error=job.last_error)
     job.state = "queued"
     job.attempts = 0
+    job.finished_at = None
     db.session.commit()
     return redirect(url_for("crm.job_detail", job_id=job_id), code=303)
