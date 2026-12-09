@@ -4,6 +4,7 @@ let isModelLoaded = false;
 let generationInProgress = false;
 let lastGeneratedPrompt = '';
 let modelLoadSequence = 0;
+let generatedModelRequest;
 const jobIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const statusPath = jobId => `/generation_progress/${jobId}`;
 let generatorStatus = 'checking';
@@ -221,6 +222,8 @@ function setupEventListeners() {
     // Обработчик кнопки генерации
     const generateButton = document.getElementById('generate-button');
     const promptInput = document.getElementById('search-input');
+    const savedJob = document.getElementById('saved-generation-job');
+    savedJob?.addEventListener('change', updateGenerationLink);
 
     
 
@@ -290,15 +293,66 @@ function renderGeneratorStatus() {
     if (element.textContent !== message) element.textContent = message;
 }
 
-function checkForPreviousGeneration() {
+function pendingGenerationId() {
     const savedStatus = sessionStorage.getItem('generationStatusUrl');
     const jobId = savedStatus?.split('/').pop();
-    if (jobIdPattern.test(jobId) && savedStatus === statusPath(jobId)) {
+    return jobIdPattern.test(jobId) && savedStatus === statusPath(jobId) ? jobId : null;
+}
+
+function savedGenerationIds() {
+    const stored = sessionStorage.getItem('savedGenerationIds') || '';
+    return new Set(stored.split(',').filter(id => jobIdPattern.test(id)));
+}
+
+function updateGenerationLink() {
+    const id = document.getElementById('saved-generation-job').value;
+    document.getElementById('resume-generation').href = jobIdPattern.test(id) ? `/generate?job=${id}` : '/generate';
+}
+
+function updateSavedGenerations(jobId, keep = true) {
+    const ids = savedGenerationIds();
+    if (jobId) {
+        if (keep) ids.add(jobId);
+        else ids.delete(jobId);
+        sessionStorage.setItem('savedGenerationIds', [...ids].join(','));
+    }
+    const selector = document.getElementById('saved-generation-job');
+    const selected = selector.value;
+    selector.replaceChildren(...[...ids].reverse().map(id => {
+        const option = document.createElement('option');
+        option.value = id;
+        option.textContent = id;
+        return option;
+    }));
+    if (ids.has(selected)) selector.value = selected;
+    document.getElementById('saved-generation-jobs').hidden = ids.size === 0;
+    updateGenerationLink();
+}
+
+function checkForPreviousGeneration() {
+    const selected = new URLSearchParams(window.location.search).get('job');
+    const current = pendingGenerationId();
+    const jobId = jobIdPattern.test(selected) ? selected : current;
+    updateSavedGenerations(current);
+    if (selected !== null) window.history.replaceState(null, '', '/generate');
+    if (jobId) {
         generateModel('', jobId);
         return;
     }
     const model = localModelUrl(localStorage.getItem('lastModelUrl'));
     if (model) loadModelWithRetry(model.pathname);
+}
+
+function pollDelay(ms, signal) {
+    return new Promise(resolve => {
+        const finish = () => {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', finish);
+            resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        signal.addEventListener('abort', finish, { once: true });
+    });
 }
 
 async function generateModel(prompt, jobId = null) {
@@ -313,48 +367,67 @@ async function generateModel(prompt, jobId = null) {
     const button = document.getElementById('generate-button');
     const progress = document.getElementById('progress-container');
     const text = document.getElementById('progress-text');
+    const pause = document.getElementById('pause-generation');
+    const tracking = new AbortController();
+    pause.onclick = () => tracking.abort();
     button.disabled = true;
+    updateSavedGenerations();
     document.getElementById('error-message').style.display = 'none';
     document.getElementById('download-button').style.display = 'none';
     document.getElementById('refresh-button')?.remove();
     modelLoadSequence++;
+    generatedModelRequest?.abort();
     removeLoadedModel();
     progress.style.display = 'block';
-    text.textContent = message('Отправка запроса…', 'Submitting job…');
+    text.textContent = jobId
+        ? message('Проверка состояния задачи…', 'Checking job status…')
+        : message('Отправка запроса…', 'Submitting job…');
 
     try {
         if (!jobId) {
-            prompt = await translateToEnglish(prompt);
             const response = await structoPost('/generate_model', { body: JSON.stringify({ prompt }) });
             const job = await response.json();
             if (!response.ok) throw new Error(job.message);
             if (!jobIdPattern.test(job.job_id) || job.status_url !== statusPath(job.job_id)) throw new Error();
             jobId = job.job_id;
-            sessionStorage.setItem('generationStatusUrl', statusPath(jobId));
         }
+        sessionStorage.setItem('generationStatusUrl', statusPath(jobId));
+        updateSavedGenerations(jobId);
+        pause.hidden = false;
 
-        while (true) {
-            const response = await fetch(statusPath(jobId)).catch(() => null);
-            if (!response || response.status >= 500) {
+        let failures = 0;
+        while (!tracking.signal.aborted) {
+            const signal = AbortSignal.any([tracking.signal, AbortSignal.timeout(5000)]);
+            const response = await fetch(statusPath(jobId), { signal }).catch(() => null);
+            const job = response?.ok ? await response.json().catch(() => null) : null;
+            if (tracking.signal.aborted) break;
+            if (!response || response.status >= 500 || [408, 429].includes(response.status)
+                || (response.ok && (job?.job_id !== jobId
+                    || !['queued', 'running', 'succeeded', 'failed'].includes(job.status)))) {
+                if (++failures === 5) {
+                    throw new Error(message(
+                        'Сервис состояния недоступен. Отслеживание можно возобновить из списка сохранённых задач.',
+                        'Job status is unavailable. Select the saved job to resume tracking.'
+                    ));
+                }
                 text.textContent = message('Повторная проверка состояния…', 'Reconnecting to job status…');
-                await new Promise(resolve => setTimeout(resolve, 2000));
+                await pollDelay(1000 * 2 ** (failures - 1), tracking.signal);
                 continue;
             }
             if (response.status === 401) {
                 throw new Error(message('Войдите, чтобы продолжить просмотр задачи.', 'Sign in to resume tracking the job.'));
             }
             if (response.status === 404) {
-                sessionStorage.removeItem('generationStatusUrl');
+                updateSavedGenerations(jobId, false);
                 throw new Error(message('Задача не найдена.', 'Job not found.'));
             }
             if (!response.ok) throw new Error();
-            const job = await response.json();
-            if (job.job_id !== jobId) throw new Error();
+            failures = 0;
 
             if (job.status === 'succeeded') {
                 const model = localModelUrl(job.model_url);
                 if (!model) throw new Error();
-                sessionStorage.removeItem('generationStatusUrl');
+                updateSavedGenerations(jobId, false);
                 lastGeneratedPrompt = job.prompt;
                 localStorage.setItem('lastModelUrl', model.pathname);
                 addRefreshButton(model.pathname, true);
@@ -362,15 +435,15 @@ async function generateModel(prompt, jobId = null) {
                 return;
             }
             if (job.status === 'failed') {
-                sessionStorage.removeItem('generationStatusUrl');
+                updateSavedGenerations(jobId, false);
                 throw new Error(message('Не удалось создать модель.', 'Generation failed.'));
             }
-            if (job.status !== 'running' && job.status !== 'queued') throw new Error();
             text.textContent = job.status === 'running'
                 ? message('Создание модели…', 'Generating model…')
                 : message('Ожидание в очереди…', 'Waiting in queue…');
-            await new Promise(resolve => setTimeout(resolve, 2000));
+            await pollDelay(2000, tracking.signal);
         }
+        showError(message('Отслеживание приостановлено. Задача сохранена.', 'Tracking paused. The job is saved.'));
     } catch (error) {
         showError(error.message || message('Не удалось получить состояние задачи.', 'Could not retrieve job status.'));
     } finally {
@@ -378,6 +451,10 @@ async function generateModel(prompt, jobId = null) {
         progress.style.display = 'none';
         text.textContent = '';
         button.disabled = false;
+        pause.hidden = true;
+        pause.onclick = null;
+        sessionStorage.removeItem('generationStatusUrl');
+        updateSavedGenerations();
     }
 }
 
@@ -395,6 +472,7 @@ function localModelUrl(value) {
 
 function loadModelWithRetry(modelUrl, maxRetries = 3) {
     const sequence = ++modelLoadSequence;
+    generatedModelRequest?.abort();
     const url = localModelUrl(modelUrl);
     if (!url) {
         showError('Некорректный адрес модели');
@@ -422,8 +500,10 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
         console.log(`Попытка загрузки модели ${retries + 1}/${maxRetries + 1}`);
         console.log('URL модели для загрузки:', modelUrl);
         
-        // Создаем кастомный загрузчик с поддержкой вершинных цветов
-        const loader = typeof CustomOBJLoader !== 'undefined' ? new CustomOBJLoader() : new THREE.OBJLoader();
+        const generated = GeneratedOBJLoader.matches(modelUrl);
+        const loader = generated ? new GeneratedOBJLoader() : new CustomOBJLoader();
+        const request = generated ? new AbortController() : null;
+        generatedModelRequest = request;
         
         // Загружаем модель
         loader.load(
@@ -450,7 +530,7 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 }
                 
                 // Применяем материал к объекту с учетом вершинных цветов
-                object.traverse((child) => {
+                if (!generated) object.traverse((child) => {
                     if (child instanceof THREE.Mesh) {
                         // Проверяем наличие вершинных цветов
                         if (child.geometry.hasAttribute('color')) {
@@ -526,7 +606,8 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                     
                     showError('Не удалось загрузить модель');
                 }
-            }
+            },
+            request?.signal
         );
     }
     
@@ -638,6 +719,12 @@ function resetCamera() {
 function removeLoadedModel() {
     if (isModelLoaded && loadedModel) {
         scene.remove(loadedModel);
+        loadedModel.traverse(child => {
+            child.geometry?.dispose();
+            const materials = Array.isArray(child.material) ? child.material : [child.material];
+            materials.forEach(material => material?.dispose());
+        });
+        loadedModel = null;
         isModelLoaded = false;
     }
 }
@@ -1186,28 +1273,6 @@ function handleSubscriptionsClick() {
                 window.location.href = '/subscriptions';
             }
         });
-}
-
-// Функция для перевода текста с русского на английский
-async function translateToEnglish(text) {
-    try {
-        const response = await structoPost('/translate', {
-            body: JSON.stringify({ text: text })
-        });
-        
-        const data = await response.json();
-        if (!response.ok) {
-            console.error('Ошибка перевода:', data.error);
-            showError(data.error || 'Ошибка перевода');
-            return text; // Возвращаем оригинальный текст в случае ошибки
-        }
-        
-        return data.translated_text;
-    } catch (error) {
-        console.error('Ошибка при переводе:', error);
-        showError('Ошибка при отправке запроса на перевод');
-        return text; // Возвращаем оригинальный текст в случае ошибки
-    }
 }
 
 async function getCurrentLanguage(need_update = "True") {

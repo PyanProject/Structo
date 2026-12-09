@@ -26,6 +26,7 @@ from werkzeug.serving import WSGIRequestHandler
 import generation_queue as queue
 from crm import crm
 from generation_artifacts import MAX_OBJ_BYTES, validate_obj
+from translator import TranslationUnavailable, translate_prompt
 from model_converter import ModelConverter
 from structo_db import ArtifactNamespace, AuditEvent, DownloadedFile, GenerationJob, User, db, postgres_url
 
@@ -68,7 +69,8 @@ WORKER_ENDPOINTS = {"worker_claim", "worker_heartbeat", "worker_fail", "worker_c
 CONVERTED_EXTENSIONS = {item["extension"] for item in ModelConverter.SUPPORTED_FORMATS.values()}
 PUBLIC_ASSETS = {
     "account.js", "scripts.js", "styles.css", "subscriptions.js", "subscriptions.css", "css/crm.css",
-    "css/generator.css", "css/prompt_guide.css", "js/CustomOBJLoader.js", "js/prompt_guide.js", "js/structo.js",
+    "css/generator.css", "css/prompt_guide.css", "js/CustomOBJLoader.js", "js/GeneratedOBJLoader.js",
+    "js/prompt_guide.js", "js/structo.js",
     "pictures/mfavicon.ico", "vendor/three.min.js", "vendor/OrbitControls.js", "vendor/OBJLoader.js",
     "pictures/model-preview.svg", "pictures/demo-preview.svg",
 }
@@ -307,6 +309,13 @@ def artifact_path(filename, *, converted=False):
     return path
 
 
+def artifact_prompt(filename, fallback):
+    generated = JOB_ARTIFACT.fullmatch(filename)
+    if generated:
+        return db.session.get(GenerationJob, UUID(hex=generated[1])).prompt
+    return fallback
+
+
 @app.get("/static/<path:filename>")
 def static(filename):
     if filename not in PUBLIC_ASSETS:
@@ -345,7 +354,7 @@ def view_model():
     artifact_path(filename)
     return render_template(
         "view_model.html",
-        prompt=request.args.get("prompt", "Без описания"),
+        prompt=artifact_prompt(filename, request.args.get("prompt", "Без описания")),
         filename=filename,
         model_url=url_for("serve_model", filename=filename),
         download_url=url_for("download_model", filename=filename),
@@ -420,7 +429,10 @@ def submit_generation():
     prompt = json_object().get("prompt")
     if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 500 or not prompt.strip().isprintable():
         abort(400, description="Enter a printable prompt of 1 to 500 characters.")
-    job = GenerationJob(owner_id=user.id, prompt=prompt.strip())
+    prompt = prompt.strip()
+    translated = local_generation_prompt(prompt)
+    job = GenerationJob(owner_id=user.id, prompt=prompt,
+                        translated_prompt=translated if translated != prompt else None)
     db.session.add(job)
     db.session.flush()
     status_url = url_for("generation_progress", job_id=job.id)
@@ -462,7 +474,7 @@ def worker_claim():
     if job is None:
         db.session.commit()
         return "", 204
-    response = jsonify(job_id=job.id, prompt=job.prompt, lease_token=job.lease_token,
+    response = jsonify(job_id=job.id, prompt=job.translated_prompt or job.prompt, lease_token=job.lease_token,
                        attempt=job.attempts, lease_seconds=int(queue.LEASE.total_seconds()))
     db.session.commit()
     return response
@@ -503,38 +515,72 @@ def worker_fail(job_id):
     return "", 204
 
 
+def acknowledge_completed(job, path):
+    if job is None or job.state != "succeeded":
+        return False
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        abort(409, description="The published OBJ is missing.")
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        abort(409, description="The published OBJ is unavailable.")
+    queue.record_worker_contact(queue.database_time())
+    db.session.commit()
+    return True
+
+
 @app.post("/worker/jobs/<uuid:job_id>/complete")
 def worker_complete(job_id):
-    request.max_content_length = MAX_OBJ_BYTES
-    content = request.get_data(cache=False)
+    if request.content_length is not None and request.content_length > MAX_OBJ_BYTES:
+        abort(413, description="OBJ size exceeds 64 MiB.")
+    # Allow one sentinel byte so an exactly full streamed body can reach EOF.
+    request.max_content_length = MAX_OBJ_BYTES + 1
     job = worker_attempt(job_id)
-    # Keep the winning token so repeat delivery cannot rewrite the artifact.
-    if job is not None and job.state == "succeeded":
-        return "", 204
-    require_live_attempt(job, queue.database_time())
-    if request.mimetype != "model/obj":
-        abort(400, description="An OBJ result is required.")
-    try:
-        validate_obj(content)
-    except ValueError:
-        abort(400, description="The result is not a valid Shap-E OBJ.")
+    if job is None:
+        abort(409, description="Invalid or expired job lease.")
     directory = owner_artifact_directory(job.owner_id)
     path = safe_path(directory, queue.filename(job.id))
+    # Keep the winning token and validate the delivery before crediting a replay.
+    if job.state != "succeeded":
+        require_live_attempt(job, queue.database_time())
+    if request.mimetype != "model/obj":
+        abort(400, description="An OBJ result is required.")
+    # Receiving and validating can take seconds. Let heartbeats renew the lease.
+    db.session.rollback()
     directory.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=directory, suffix=".tmp", delete=False) as stream:
         staged = Path(stream.name)
         try:
-            stream.write(content)
+            size = 0
+            while chunk := request.stream.read(64 * 1024):
+                size += len(chunk)
+                if size > MAX_OBJ_BYTES:
+                    abort(413, description="OBJ size exceeds 64 MiB.")
+                stream.write(chunk)
             stream.flush()
+            stream.seek(0)
+            try:
+                validate_obj(stream)
+            except ValueError:
+                abort(400, description="The result is not a valid Shap-E OBJ.")
             os.fsync(stream.fileno())
             stream.close()
+            job = worker_attempt(job_id)
+            if acknowledge_completed(job, path):
+                return "", 204
             now = queue.database_time()
             require_live_attempt(job, now)
-            staged.replace(path)
+            lease_expires_at = job.lease_expires_at
             job.state = "succeeded"
             job.lease_expires_at = None
             job.finished_at = now
             queue.record_worker_contact(now)
+            db.session.flush()
+            if queue.database_time() >= lease_expires_at:
+                abort(409, description="Invalid or expired job lease.")
+            # A failed or interrupted commit leaves an owner-invisible orphan.
+            # A later live attempt may replace it under the same row lock.
+            staged.replace(path)
             db.session.commit()
         finally:
             stream.close()
@@ -606,7 +652,8 @@ def user_models():
             if error.code == 404:
                 continue
             raise
-        models.append({"filename": file.name, "prompt": file.stem, "converted": False})
+        prompt = artifact_prompt(file.name, file.stem)
+        models.append({"filename": file.name, "prompt": prompt, "converted": False})
     return jsonify(success=True, models=models)
 
 
@@ -672,14 +719,24 @@ def api_subscription():
     return jsonify(subscription=g.user.subscription if g.user else 1)
 
 
+def local_generation_prompt(value):
+    try:
+        return translate_prompt(value, os.environ.get("STRUCTO_TRANSLATION_MODEL"))
+    except TranslationUnavailable:
+        description = (
+            "Local translation is unavailable. Enter the prompt in English."
+            if session.get("lang") == "en" else
+            "Локальный перевод недоступен. Введите промпт на английском."
+        )
+        abort(503, description=description)
+
+
 @app.post("/translate")
 def translate_text():
     value = json_object().get("text")
-    if not isinstance(value, str):
-        abort(400, description="Укажите текст")
-    if re.search(r"[А-Яа-яЁё]", value):
-        return jsonify(error="Локальный перевод отключён. Введите промпт на английском"), 503
-    return jsonify(translated_text=value)
+    if not isinstance(value, str) or not 1 <= len(value) <= 500 or not value.isprintable():
+        abort(400, description="Enter printable text of 1 to 500 characters.")
+    return jsonify(translated_text=local_generation_prompt(value))
 
 
 @app.get("/api/formats")
@@ -697,6 +754,7 @@ def convert_model(filename):
     prompt = data.get("prompt", "Без описания")
     if not isinstance(prompt, str) or len(prompt) > 500 or "\x00" in prompt:
         abort(400, description="Некорректное описание модели")
+    prompt = artifact_prompt(filename, prompt)
     safe_path(source.parent, "converted")
     result = ModelConverter(source.parent).convert_model(source.name, target_format)
     if not result["success"]:

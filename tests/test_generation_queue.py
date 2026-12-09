@@ -2,11 +2,14 @@ import importlib.util
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
+import hashlib
 from io import StringIO
 from pathlib import Path
 from secrets import token_hex
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Barrier, Event, Thread
+from time import perf_counter
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from uuid import UUID
@@ -20,14 +23,32 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 from werkzeug.serving import make_server
 
-from generation_artifacts import MAX_OBJ_BYTES
+from generation_artifacts import MAX_OBJ_BYTES, validate_obj
 from generation_queue import MAX_ATTEMPTS, filename
 from generation_worker import WorkerAPI, poll
-from structo_db import ArtifactNamespace, AuditEvent, GenerationError, User, db, postgres_url
+from structo_db import ArtifactNamespace, AuditEvent, GenerationError, GenerationJob, User, WorkerHeartbeat, db, postgres_url
+from translator import TranslationUnavailable, translate_prompt
 
 
 ROOT = Path(__file__).resolve().parents[1]
 OBJ = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"
+
+
+def write_colored_grid(target):
+    """Write connected colored triangles with Shap-E-like decimal vertex records."""
+    side = 640
+    with target.open("w", encoding="ascii", newline="\n") as stream:
+        for row in range(side):
+            for col in range(side):
+                stream.write(
+                    f"v {col / side:.10f} {row / side:.10f} {((row + col) % 5) / 1000:.10f} "
+                    "0.125000 0.375000 0.750000\n"
+                )
+        for row in range(side - 1):
+            for col in range(side - 1):
+                a = row * side + col + 1
+                b = a + side
+                stream.write(f"f {a} {a + 1} {b}\nf {a + 1} {b + 1} {b}\n")
 
 
 @unittest.skipUnless(os.environ.get("STRUCTO_TEST_DATABASE_URL"), "Set STRUCTO_TEST_DATABASE_URL for PostgreSQL 17 tests")
@@ -67,6 +88,7 @@ class GenerationQueueTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("structo_queue_test_app", ROOT / "app.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        self.module = module
         self.app = module.app
         self.request_handler = module.LocalRequestHandler
 
@@ -117,6 +139,7 @@ class GenerationQueueTests(unittest.TestCase):
 
     def expire(self, job):
         with self.app.app_context(), db.engine.begin() as connection:
+            connection.execute(text("SET LOCAL lock_timeout = '2s'"))
             connection.execute(text(
                 "UPDATE generation_job SET lease_expires_at = clock_timestamp() - interval '1 second' "
                 "WHERE id = :id"
@@ -169,6 +192,9 @@ class GenerationQueueTests(unittest.TestCase):
                 expected = "failed" if attempt == MAX_ATTEMPTS else "queued"
                 self.assertEqual((progress["status"], progress["attempts"]), (expected, attempt))
                 self.assertNotIn("download_url", progress)
+                with self.app.app_context():
+                    recorded = GenerationError.query.filter_by(job_id=UUID(job_id), code="worker_failed")
+                    self.assertEqual(recorded.count(), attempt)
 
             self.assertEqual(worker.post("/worker/claim")[0], 204)
             self.assertEqual(self.owner.get(f"/models/{artifact_name}").status_code, 404)
@@ -240,6 +266,57 @@ class GenerationQueueTests(unittest.TestCase):
         self.assertEqual(self.complete(winner).status_code, 204)
         self.assertEqual(self.worker_post("claim").json["job_id"], second["job_id"])
 
+    def test_local_translation_precedes_enqueue_and_history_keeps_original(self):
+        examples = {"синий куб": "blue cube", "красный robot": "red robot"}
+
+        class FakeSource:
+            def encode(self, value, *, out_type):
+                return [value]
+
+        class FakeModel:
+            def translate_batch(self, batch, **options):
+                (prompt, eos), = batch
+                if eos != "</s>":
+                    raise AssertionError("Missing end token")
+                return [SimpleNamespace(hypotheses=[[examples[prompt]]])]
+
+        class FakeTarget:
+            def decode(self, tokens):
+                return tokens[0]
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "model").mkdir()
+            (root / "source.spm").touch()
+            (root / "target.spm").touch()
+            with patch.dict(os.environ, {"STRUCTO_TRANSLATION_MODEL": str(root)}), patch(
+                "translator.load_model", return_value=(FakeModel(), FakeSource(), FakeTarget())
+            ) as load:
+                for original, translated in examples.items():
+                    submitted = self.user_post(self.owner, "/generate_model", {"prompt": original})
+                    self.assertEqual(submitted.status_code, 202)
+                    job = submitted.json
+                    claim = self.worker_post("claim").json
+                    self.assertEqual(claim["prompt"], translated)
+                    self.assertEqual(self.complete(claim).status_code, 204)
+                    self.assertEqual(self.owner.get(job["status_url"]).json["prompt"], original)
+                    history = self.owner.get("/user_models").json["models"]
+                    self.assertIn(original, [entry["prompt"] for entry in history])
+                self.assertEqual(load.call_count, len(examples))
+                with patch("socket.getaddrinfo", side_effect=AssertionError("Translation attempted DNS")), patch(
+                    "socket.socket.connect", side_effect=AssertionError("Translation attempted a socket connection")
+                ):
+                    self.assertEqual(translate_prompt("красный robot", str(root)), "red robot")
+                    with self.assertRaises(TranslationUnavailable):
+                        translate_prompt("куб", "//invalid.example/model")
+        with patch.dict(os.environ, {"STRUCTO_TRANSLATION_MODEL": ""}):
+            rejected = self.user_post(self.owner, "/generate_model", {"prompt": "куб"})
+            self.assertEqual(rejected.status_code, 503)
+            self.assertIn("английском", rejected.json["message"])
+            self.assertEqual(self.worker_post("claim").status_code, 204)
+            self.submit()
+            self.assertEqual(self.worker_post("claim").json["prompt"], "synthetic blue cube")
+
     def test_heartbeat_expiry_and_bounded_retries(self):
         job = self.submit()
         claim = self.worker_post("claim").json
@@ -289,10 +366,28 @@ class GenerationQueueTests(unittest.TestCase):
         self.assertEqual(self.owner.get(f"/models/{name}").status_code, 404)
         self.assertEqual(self.owner.get("/user_models").json["models"], [])
         self.assertEqual(self.complete(claim).status_code, 204)
-        self.assertEqual(self.complete(claim, OBJ + b"# ignored retry\n").status_code, 204)
-        self.assertEqual(self.complete({**claim, "lease_token": str(UUID(int=0))}).status_code, 409)
+        path = directory / name
+        original_info = path.stat()
+        with self.app.app_context(), db.engine.begin() as connection:
+            connection.execute(text("UPDATE worker_heartbeat SET last_seen_at = clock_timestamp() - interval '1 minute'"))
+            previous = connection.scalar(text("SELECT last_seen_at FROM worker_heartbeat"))
         with self.app.app_context():
-            db.engine.dispose()
+            initial_result = db.session.get(GenerationJob, UUID(job["job_id"])).finished_at
+            initial_events = GenerationError.query.count(), AuditEvent.query.count()
+        self.assertEqual(self.complete(claim, OBJ + b"# ignored retry\n").status_code, 204)
+        with self.app.app_context():
+            received = db.session.get(WorkerHeartbeat, 1).last_seen_at
+            self.assertGreater(received, previous)
+        self.assertEqual(self.complete({**claim, "lease_token": str(UUID(int=0))}).status_code, 409)
+        self.assertEqual(self.complete({**claim, "lease_token": "invalid"}).status_code, 409)
+        self.assertEqual(self.complete(claim, b"invalid replay").status_code, 400)
+        with self.app.app_context():
+            self.assertEqual(db.session.get(WorkerHeartbeat, 1).last_seen_at, received)
+            self.assertEqual(db.session.get(GenerationJob, UUID(job["job_id"])).finished_at, initial_result)
+            self.assertEqual((GenerationError.query.count(), AuditEvent.query.count()), initial_events)
+        self.assertEqual(list(directory.iterdir()), [path])
+        self.assertEqual(path.stat().st_mtime_ns, original_info.st_mtime_ns)
+        self.assertEqual(path.read_bytes(), OBJ)
         result = self.owner.get(job["status_url"]).json
         self.assertEqual(result["status"], "succeeded")
         for url, anonymous_status in (
@@ -320,20 +415,103 @@ class GenerationQueueTests(unittest.TestCase):
             expected = "failed" if attempt == MAX_ATTEMPTS else "queued"
             self.assertEqual(self.owner.get(job["status_url"]).json["status"], expected)
 
-    def test_completion_accepts_obj_at_observed_shape_e_size(self):
+    def test_large_colored_mesh_through_worker_and_download(self):
+        job = self.submit()
+        server = self.start_loopback_server()
+        worker = WorkerAPI(server.server_port, self.worker_token)
+        expected = {}
+
+        def fake_shap_e(prompt, steps, seed, target, device):
+            write_colored_grid(target)
+            expected["size"] = target.stat().st_size
+            with target.open("rb") as stream:
+                expected["digest"] = hashlib.file_digest(stream, "sha256").digest()
+
+        with TemporaryDirectory() as staging:
+            self.assertEqual(poll(worker, fake_shap_e, "fake", staging, once=True), 0)
+        self.assertGreater(expected["size"], 32 * 1024 * 1024)
+        self.assertLessEqual(expected["size"], MAX_OBJ_BYTES)
+        result = self.owner.get(job["status_url"]).json
+        self.assertEqual((result["status"], result["attempts"]), ("succeeded", 1))
+        for key in ("model_url", "download_url"):
+            with self.owner.get(result[key]) as artifact:
+                self.assertEqual(artifact.status_code, 200)
+                self.assertEqual(artifact.content_length, expected["size"])
+                digest = hashlib.sha256()
+                for chunk in artifact.response:
+                    digest.update(chunk)
+                self.assertEqual(digest.digest(), expected["digest"])
+        self.assertEqual(self.owner.get("/view_model", query_string={"filename": result["filename"]}).status_code, 200)
+        self.assert_large_mesh_view_budget(server.server_port, result["filename"])
+
+    def assert_large_mesh_view_budget(self, port, filename):
+        from playwright.sync_api import sync_playwright
+
+        origin = f"http://127.0.0.1:{port}"
+        session_cookie = self.owner.get_cookie(self.app.config["SESSION_COOKIE_NAME"])
+        view_seconds = 30
+        view_memory_bytes = 256 * 1024 * 1024
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(
+                channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"),
+                args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+            )
+            try:
+                context = browser.new_context(service_workers="block")
+                context.route("**/*", lambda route: (
+                    route.continue_() if route.request.url.startswith(origin + "/") else route.abort()
+                ))
+                context.add_cookies([{"name": session_cookie.key, "value": session_cookie.value, "url": origin}])
+                page = context.new_page()
+                devtools = context.new_cdp_session(page)
+                peak_bytes = 0
+                started = perf_counter()
+                response = page.goto(origin + "/view_model?filename=" + filename, wait_until="domcontentloaded",
+                                     timeout=view_seconds * 1000)
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.url, origin + "/view_model?filename=" + filename)
+                triangles = 0
+                while perf_counter() - started < view_seconds:
+                    heap = devtools.send("Runtime.getHeapUsage")
+                    peak_bytes = max(peak_bytes, heap["usedSize"] + heap["backingStorageSize"])
+                    triangles = page.evaluate("renderer?.info.render.triangles || 0")
+                    if triangles:
+                        break
+                    page.wait_for_timeout(50)
+                elapsed = perf_counter() - started
+                measurement = f"Large OBJ first rendered frame: {elapsed:.2f} s, sampled JS heap and backing storage: {peak_bytes / (1024 ** 2):.1f} MiB"
+                print(measurement)
+                self.assertEqual(triangles, 2 * 639 ** 2, measurement)
+                self.assertLess(elapsed, view_seconds, measurement)
+                self.assertLessEqual(peak_bytes, view_memory_bytes, measurement)
+            finally:
+                browser.close()
+
+    def test_completion_stream_limit_and_one_byte_over(self):
         job = self.submit()
         claim = self.worker_post("claim").json
         comment = b"#" + b" " * 1022 + b"\n"
-        full_lines, tail = divmod(16_991_645 - len(OBJ) - 1, len(comment))
-        content = OBJ + comment * full_lines + comment[:tail] + b"\n"
+        lines, tail = divmod(MAX_OBJ_BYTES - len(OBJ), len(comment))
+        with TemporaryFile() as body:
+            body.write(OBJ)
+            for _ in range(lines):
+                body.write(comment)
+            body.write(comment[:tail] + b" ")
+            def submit_stream():
+                body.seek(0)
+                return self.worker_post("complete", claim, input_stream=body, content_type="model/obj",
+                                        environ_overrides={"wsgi.input_terminated": True, "CONTENT_LENGTH": ""})
 
-        self.assertEqual(self.complete(claim, b" " * (MAX_OBJ_BYTES + 1)).status_code, 413)
-        self.assertEqual(self.complete(claim, content).status_code, 204)
+            self.assertEqual(submit_stream().status_code, 413)
+            root = self.app.config["ARTIFACT_ROOT"]
+            self.assertEqual(list(root.rglob("*.tmp")), [])
+            self.assertEqual(list(root.rglob("*.obj")), [])
+            self.assertEqual(self.owner.get(job["status_url"]).json["status"], "running")
+            body.truncate(MAX_OBJ_BYTES)
+            self.assertEqual(submit_stream().status_code, 204)
         result = self.owner.get(job["status_url"]).json
-        self.assertEqual((result["status"], result["attempts"]), ("succeeded", 1))
-        with self.owner.get(result["model_url"]) as artifact:
-            self.assertEqual(artifact.status_code, 200)
-            self.assertTrue(artifact.data == content, "Stored OBJ differs from the upload.")
+        self.assertEqual(result["status"], "succeeded")
+        self.assertEqual(self.owner.head(result["download_url"]).content_length, MAX_OBJ_BYTES)
 
     def test_api_rejects_invalid_obj_before_publishing(self):
         job = self.submit()
@@ -347,7 +525,25 @@ class GenerationQueueTests(unittest.TestCase):
             self.assertEqual(self.complete(claim, invalid).status_code, 400)
             self.assertEqual(self.owner.get(job["status_url"]).json["status"], "running")
             self.assertEqual(list(self.app.config["ARTIFACT_ROOT"].rglob("*.obj")), [])
+            self.assertEqual(list(self.app.config["ARTIFACT_ROOT"].rglob("*.tmp")), [])
         self.assertEqual(self.complete(claim, OBJ + b"v 2 0 0\nf 1 2 4\n").status_code, 204)
+
+    def test_completion_remains_fenced_if_lease_changes_during_validation(self):
+        job = self.submit()
+        claim = self.worker_post("claim").json
+        replacements = []
+
+        def reassign_during_validation(stream):
+            validate_obj(stream)
+            self.expire(claim)
+            replacements.append(self.worker_post("claim").json)
+
+        with patch.object(self.module, "validate_obj", side_effect=reassign_during_validation):
+            self.assertEqual(self.complete(claim).status_code, 409)
+        self.assertEqual(list(self.app.config["ARTIFACT_ROOT"].rglob("*.tmp")), [])
+        self.assertEqual(list(self.app.config["ARTIFACT_ROOT"].rglob("*.obj")), [])
+        self.assertEqual(replacements[0]["job_id"], job["job_id"])
+        self.assertEqual(self.complete(replacements[0]).status_code, 204)
 
     def test_browser_tracks_explicit_fake_worker_and_downloads(self):
         try:

@@ -1,20 +1,58 @@
 """Poll the local Flask queue from the GPU environment and run Shap-E."""
 import argparse
+from contextlib import ExitStack, nullcontext
 from http.client import HTTPConnection, HTTPException
 import json
 import os
 from pathlib import Path
 import re
+from shutil import rmtree
+import stat
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 from threading import Event, Thread
 from time import monotonic, sleep
 
-from generation_artifacts import MAX_OBJ_BYTES, validate_obj
+from generation_artifacts import (
+    INVALID_OBJ_EXIT, MAX_OBJ_BYTES, OBJ_TOO_LARGE_EXIT, InvalidOBJ, OBJTooLarge, validate_obj,
+)
+from generation_process import GPU_JOB_NAME, GPUSlotBusy, WindowsJob, gpu_slot, run_contained
 
 
 HOST = "127.0.0.1"
 MAX_GENERATION_SECONDS = 600
+ATTEMPT_PREFIX = "structo-attempt-"
+ATTEMPT_DIRECTORY = re.compile(r"structo-attempt-[a-z0-9_]{8}")
+
+
+def clean_staging(root):
+    """Run while exclusively holding gpu.lock and after excluding a prior process tree."""
+    for path in root.iterdir():
+        if not ATTEMPT_DIRECTORY.fullmatch(path.name):
+            continue
+        try:
+            info = path.lstat()
+            if not stat.S_ISDIR(info.st_mode) or (
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ) or path.resolve().parent != root.resolve():
+                print(f"Skipped staging entry {path.name}.", flush=True)
+                continue
+            rmtree(path)
+            print(f"Removed interrupted staging directory {path.name}.", flush=True)
+        except OSError:
+            print(f"Could not remove staging entry {path.name}.", file=sys.stderr, flush=True)
+
+
+class AttemptLease:
+    def __init__(self, expires_at):
+        self.expires_at = expires_at
+        self.rejected = Event()
+
+    def is_set(self):
+        return self.rejected.is_set() or monotonic() >= self.expires_at
+
+    def wait(self, seconds):
+        return self.rejected.wait(min(seconds, max(0, self.expires_at - monotonic()))) or self.is_set()
 
 
 def loopback_only(event, args):
@@ -36,28 +74,31 @@ class WorkerAPI:
             headers["X-Structo-Lease"] = lease
         if content is not None:
             headers["Content-Type"] = "model/obj"
-        connection = HTTPConnection(HOST, self.port, timeout=10)
+            headers["Content-Length"] = str(content.stat().st_size)
+        connection = HTTPConnection(HOST, self.port, timeout=60 if content is not None else 10)
         try:
-            connection.request("POST", path, body=content, headers=headers)
-            response = connection.getresponse()
-            return response.status, response.read()
+            with content.open("rb") if content is not None else nullcontext() as body:
+                connection.request("POST", path, body=body, headers=headers)
+                response = connection.getresponse()
+                return response.status, response.read()
         finally:
             connection.close()
 
 
 def heartbeat(api, path, lease, seconds, stopped, lost):
-    deadline = monotonic() + MAX_GENERATION_SECONDS
-    while not stopped.wait(seconds / 4):
-        if monotonic() >= deadline:
-            lost.set()
+    while not stopped.wait(min(seconds / 4, max(0, lost.expires_at - monotonic()))):
+        started = monotonic()
+        if lost.is_set():
             return
         try:
             status, _ = api.post(path + "/heartbeat", lease)
         except (OSError, HTTPException):
             continue
-        if status in {401, 403, 404, 409}:
-            lost.set()
+        if lost.is_set() or status in {401, 403, 404, 409}:
+            lost.rejected.set()
             return
+        if status == 204:
+            lost.expires_at = started + seconds
 
 
 def report(api, path, lease, content=None):
@@ -73,31 +114,53 @@ def report(api, path, lease, content=None):
     return 503
 
 
-def process(api, job, run_generation, device, staging_root):
+def process(api, job, run_generation, device, staging_root, *, claim_started=None):
     path = f"/worker/jobs/{job['job_id']}"
     lease = job["lease_token"]
-    stopped, lost = Event(), Event()
-    monitor = Thread(target=heartbeat, args=(api, path, lease, job["lease_seconds"], stopped, lost))
+    stopped = Event()
+    started = monotonic()
+    claim_started = started if claim_started is None else claim_started
+    seconds = job["lease_seconds"]
+    lost = AttemptLease(claim_started + seconds)
+    monitor = Thread(target=heartbeat, args=(api, path, lease, seconds, stopped, lost))
     monitor.start()
     try:
-        try:
-            with TemporaryDirectory(dir=staging_root) as temporary:
-                target = Path(temporary) / "result.obj"
-                run_generation(job["prompt"], 8, 42, target, device)
+        with ExitStack() as staging:
+            try:
+                temporary = Path(mkdtemp(dir=staging_root, prefix=ATTEMPT_PREFIX))
+                staging.callback(rmtree, temporary)
+                target = temporary / "result.obj"
+                if run_generation is None:
+                    command = child_command(target)
+                    payload = json.dumps(job["prompt"]).encode("ascii")
+                    try:
+                        run_contained(command, payload, lost, started + MAX_GENERATION_SECONDS)
+                    except (SystemExit, KeyboardInterrupt):
+                        # Recovery waits for the previous Job Object before removing staging.
+                        staging.pop_all()
+                        raise
+                else:
+                    run_generation(job["prompt"], 8, 42, target, device)
+                if target.stat().st_size > MAX_OBJ_BYTES:
+                    raise OBJTooLarge("OBJ size exceeds 64 MiB.")
                 with target.open("rb") as stream:
-                    content = stream.read(MAX_OBJ_BYTES + 1)
-                validate_obj(content)
-        except Exception:
-            print("Generation attempt failed.", file=sys.stderr, flush=True)
-            if not lost.is_set():
+                    validate_obj(stream)
+            except Exception as error:
+                reason = "artifact_too_large" if isinstance(error, OBJTooLarge) else (
+                    "invalid_obj" if isinstance(error, ValueError) else "worker_failed"
+                )
+                print(f"Generation attempt failed ({reason}).", file=sys.stderr, flush=True)
+                if not lost.is_set():
+                    report(api, path + "/fail", lease)
+                return False
+            if lost.is_set():
+                return False
+            status = report(api, path + "/complete", lease, target)
+            if status in {400, 413}:
+                reason = "artifact_too_large" if status == 413 else "invalid_obj"
+                print(f"Result delivery was rejected ({reason}).", file=sys.stderr, flush=True)
                 report(api, path + "/fail", lease)
-            return False
-        if lost.is_set():
-            return False
-        status = report(api, path + "/complete", lease, content)
-        if status in {400, 413}:
-            report(api, path + "/fail", lease)
-        return status == 204
+            return status == 204
     finally:
         stopped.set()
         monitor.join()
@@ -105,12 +168,14 @@ def process(api, job, run_generation, device, staging_root):
 
 def poll(api, run_generation, device, staging_root, once):
     while True:
+        claim_started = monotonic()
         try:
             status, body = api.post("/worker/claim")
         except (OSError, HTTPException):
             status = 503
         if status == 200:
-            completed = process(api, json.loads(body), run_generation, device, staging_root)
+            completed = process(api, json.loads(body), run_generation, device, staging_root,
+                                claim_started=claim_started)
             print("Job completed." if completed else "Job attempt ended without confirmed completion.", flush=True)
             if once:
                 return 0 if completed else 1
@@ -123,6 +188,17 @@ def poll(api, run_generation, device, staging_root, once):
             sleep(3)
 
 
+def child_command(target=None):
+    return [sys.executable, str(Path(__file__).resolve()), "--generation-child",
+            str(target) if target is not None else "--check"]
+
+
+def recover_staging(staging_root, *, job_name=GPU_JOB_NAME):
+    # The file slot can be available before Windows disposes of the previous tree.
+    with WindowsJob(job_name, wait_seconds=15):
+        clean_staging(staging_root)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=5003)
@@ -133,31 +209,48 @@ def main():
         parser.error("Provide a 64-character lowercase hex STRUCTO_WORKER_TOKEN and a valid port.")
     sys.addaudithook(loopback_only)
 
-    from filelock import FileLock, Timeout
+    if os.name != "nt":
+        raise SystemExit("The GPU worker requires Windows Job Object containment.")
 
-    from shape_server import CACHE, PROJECT, run_generation, torch
-
-    os.chdir(PROJECT)
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA is unavailable.")
-    weights = ("text_cond.pt", "text_cond_config.yaml", "diffusion_config.yaml",
-               "transmitter.pt", "transmitter_config.yaml", "ViT-L-14.pt")
-    if any(not (CACHE / name).is_file() for name in weights):
-        raise SystemExit("The local Shap-E weight cache is incomplete.")
-    staging_root = PROJECT / "output" / "worker"
-    staging_root.mkdir(parents=True, exist_ok=True)
-    if staging_root.resolve() != staging_root:
-        raise SystemExit("The worker staging directory must be a local directory outside static.")
+    project = Path(__file__).resolve().parent
+    os.chdir(project)
     # Hold the machine-local GPU slot through generation even if the database lease expires.
     try:
-        with FileLock(staging_root / "gpu.lock", timeout=0):
-            device = torch.device("cuda:0")
-            torch.empty(1, device=device)
-            torch.cuda.empty_cache()
-            return poll(WorkerAPI(args.port, token), run_generation, device, staging_root, args.once)
-    except Timeout:
+        with gpu_slot(project) as staging_root:
+            recover_staging(staging_root)
+            try:
+                run_contained(child_command(), b"null", Event(), monotonic() + 60)
+            except Exception:
+                raise SystemExit("GPU preflight failed. Check CUDA, local dependencies and the Shap-E weight cache.") from None
+            return poll(WorkerAPI(args.port, token), None, None, staging_root, args.once)
+    except GPUSlotBusy:
         raise SystemExit("A generation worker already holds the GPU slot.") from None
 
 
+def generation_child(target):
+    payload = sys.stdin.buffer.read(8192)
+    if not payload:
+        return 1
+    sys.addaudithook(loopback_only)
+    from shape_server import CACHE, run_generation, torch
+
+    device = torch.device("cuda:0")
+    torch.empty(1, device=device)
+    torch.cuda.empty_cache()
+    if target == "--check":
+        weights = ("text_cond.pt", "text_cond_config.yaml", "diffusion_config.yaml",
+                   "transmitter.pt", "transmitter_config.yaml", "ViT-L-14.pt")
+        return 0 if all((CACHE / name).is_file() for name in weights) else 1
+    try:
+        run_generation(json.loads(payload), 8, 42, Path(target), device, max_obj_bytes=MAX_OBJ_BYTES)
+    except OBJTooLarge:
+        return OBJ_TOO_LARGE_EXIT
+    except InvalidOBJ:
+        return INVALID_OBJ_EXIT
+    return 0
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--generation-child":
+        sys.exit(generation_child(sys.argv[2]))
     sys.exit(main())

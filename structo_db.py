@@ -110,6 +110,7 @@ class GenerationJob(db.Model):
     id = db.Column(db.Uuid, primary_key=True, default=uuid4)
     owner_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
     prompt = db.Column(db.String(500), nullable=False)
+    translated_prompt = db.Column(db.String(500))
     state = db.Column(db.String(9), nullable=False, server_default="queued")
     attempts = db.Column(db.SmallInteger, nullable=False, server_default="0")
     lease_token = db.Column(db.Uuid)

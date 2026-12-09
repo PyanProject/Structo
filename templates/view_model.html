@@ -13,6 +13,7 @@
     <!-- Подключаем библиотеки Three.js -->
     <script src="{{ url_for('static', filename='vendor/three.min.js') }}"></script>
     <script src="{{ url_for('static', filename='vendor/OBJLoader.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/GeneratedOBJLoader.js') }}"></script>
     <script src="{{ url_for('static', filename='vendor/OrbitControls.js') }}"></script>
     <script src="{{ url_for('static', filename='js/structo.js') }}"></script>
 </head>
@@ -243,7 +244,7 @@
             console.log('Начинаем загрузку модели:', url);
             
             // Создаем загрузчик OBJ
-            const loader = new THREE.OBJLoader();
+            const loader = GeneratedOBJLoader.matches(url) ? new GeneratedOBJLoader() : new THREE.OBJLoader();
             
             // Загружаем модель
             loader.load(

@@ -17,6 +17,7 @@
     <script src="{{ url_for('static', filename='vendor/OrbitControls.js') }}"></script>
     <!-- Подключаем наш кастомный загрузчик OBJ с поддержкой вершинных цветов -->
     <script src="{{ url_for('static', filename='js/CustomOBJLoader.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/GeneratedOBJLoader.js') }}"></script>
     <script src="{{ url_for('static', filename='js/structo.js') }}"></script>
 </head>
 <body>
@@ -101,11 +102,17 @@
                 <p id="generator-status" role="status">Проверяем состояние GPU-воркера…</p>
                 <!-- Блок с сообщениями об ошибках -->
                 <div id="error-message" class="error-message" style="display: none;"></div>
+                <div id="saved-generation-jobs" hidden>
+                    <label for="saved-generation-job">{{ 'Saved jobs' if lang == 'en' else 'Сохранённые задачи' }}</label>
+                    <select id="saved-generation-job"></select>
+                    <a id="resume-generation" href="{{ url_for('main_page') }}">{{ 'Resume tracking' if lang == 'en' else 'Продолжить отслеживание' }}</a>
+                </div>
                 
                 <!-- Индикатор прогресса генерации -->
                 <div id="progress-container" class="progress-container">
                     <div class="spinner"></div>
                     <div id="progress-text" class="progress-text" role="status">Генерация 3D модели...</div>
+                    <button id="pause-generation" type="button" hidden>{{ 'Pause tracking' if lang == 'en' else 'Приостановить отслеживание' }}</button>
                 </div>
             
             <!-- Блок результата с 3D моделью -->
