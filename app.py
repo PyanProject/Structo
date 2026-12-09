@@ -410,7 +410,8 @@ def set_language():
 
 @app.get("/check_generator_status")
 def generator_status():
-    return jsonify(status="available")
+    status, heartbeat = queue.worker_status()
+    return jsonify(status=status, heartbeat=heartbeat)
 
 
 @app.post("/generate_model")

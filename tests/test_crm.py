@@ -183,6 +183,25 @@ class CRMTests(unittest.TestCase):
             self.assertGreater(job.finished_at, started)
         self.assertIn(b"100.0%", self.admin.get("/admin/dashboard").data)
 
+    def test_public_worker_status_tracks_contact_and_active_claim(self):
+        public = self.app.test_client()
+
+        def assert_status(status, heartbeat):
+            response = public.get("/check_generator_status")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json, {"status": status, "heartbeat": heartbeat})
+
+        assert_status("offline", "missing")
+        self.assertEqual(self.worker_post("claim").status_code, 204)
+        assert_status("available", "fresh")
+        with self.app.app_context():
+            db.session.get(WorkerHeartbeat, 1).last_seen_at = database_time() - timedelta(seconds=61)
+            db.session.commit()
+        assert_status("offline", "stale")
+        job_id = self.submit_job()
+        self.assertEqual(self.worker_post("claim").json["job_id"], job_id)
+        assert_status("busy", "fresh")
+
     def test_monitoring_migration_preserves_known_errors_without_inventing_legacy_timings(self):
         config = Config(str(ROOT / "alembic.ini"))
         command.downgrade(config, "20261207_03")

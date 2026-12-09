@@ -93,6 +93,7 @@ class BrowserSecureBaselineTests(unittest.TestCase):
 
     def test_generator_requires_sign_in_and_stops_progress(self):
         self.page.goto(self.origin + "/generate")
+        expect(self.page.locator("#generator-status")).to_contain_text("ещё не связывался")
         self.page.locator("#search-input").fill("synthetic blue cube")
         button = self.page.locator("#generate-button")
         with self.page.expect_response(lambda response: response.url == self.origin + "/generate_model") as result:

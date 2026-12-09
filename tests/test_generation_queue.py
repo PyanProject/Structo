@@ -384,7 +384,7 @@ class GenerationQueueTests(unittest.TestCase):
                 page.locator("#generate-button").click()
             self.assertEqual(submitted.value.status, 202)
             job = submitted.value.json()
-            progress = page.get_by_role("status")
+            progress = page.locator("#progress-text[role='status']")
             expect(progress).to_contain_text("Ожидание в очереди")
             with ThreadPoolExecutor(max_workers=1) as pool, TemporaryDirectory() as staging:
                 fake_worker = pool.submit(poll, WorkerAPI(server.server_port, self.worker_token),

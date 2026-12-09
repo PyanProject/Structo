@@ -63,6 +63,18 @@ def database_time():
     return db.session.scalar(select(func.clock_timestamp()))
 
 
+def worker_status():
+    now = func.statement_timestamp(type_=db.DateTime(timezone=True))
+    last_seen = select(WorkerHeartbeat.last_seen_at).where(WorkerHeartbeat.id == 1).scalar_subquery()
+    busy = select(Job.id).where(Job.state == "running", Job.lease_expires_at > now).exists()
+    as_of, seen, running = db.session.execute(select(now, last_seen, busy)).one()
+    if seen is None:
+        return "offline", "missing"
+    if as_of - seen >= LEASE:
+        return "offline", "stale"
+    return ("busy" if running else "available"), "fresh"
+
+
 def record_worker_contact(now):
     heartbeat = insert(WorkerHeartbeat).values(id=1, last_seen_at=now)
     db.session.execute(heartbeat.on_conflict_do_update(

@@ -6,6 +6,7 @@ let lastGeneratedPrompt = '';
 let modelLoadSequence = 0;
 const jobIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const statusPath = jobId => `/generation_progress/${jobId}`;
+let generatorStatus = 'checking';
 
 // Идеи для промптов
 globallang = "";
@@ -35,6 +36,7 @@ const promptIdeas = [
 
 // Событие загрузки документа
 document.addEventListener('DOMContentLoaded', function() {
+    pollGeneratorStatus();
     // Инициализация сцены Three.js
     initScene();
     
@@ -249,6 +251,43 @@ function setupEventListeners() {
             await generateModel(ideaText);
         });
     }
+}
+
+async function pollGeneratorStatus() {
+    let status = 'unknown';
+    try {
+        const response = await fetch('/check_generator_status', { signal: AbortSignal.timeout(5000) });
+        if (response.ok) {
+            const worker = await response.json();
+            if (worker.heartbeat === 'fresh' && ['available', 'busy'].includes(worker.status)) {
+                status = worker.status;
+            } else if (worker.status === 'offline') {
+                if (worker.heartbeat === 'missing') status = 'missing';
+                if (worker.heartbeat === 'stale') status = 'stale';
+            }
+        }
+    } catch {
+        // Worker status is informational. Job submission and tracking use their own requests.
+    }
+    generatorStatus = status;
+    renderGeneratorStatus();
+    setTimeout(pollGeneratorStatus, 10000);
+}
+
+function renderGeneratorStatus() {
+    const messages = {
+        checking: ['Проверяем состояние GPU-воркера…', 'Checking GPU worker status…'],
+        available: ['GPU-воркер готов к работе.', 'GPU worker is available.'],
+        busy: ['GPU-воркер занят. Новые задачи добавляются в очередь.', 'GPU worker is busy. New jobs will be queued.'],
+        missing: ['GPU-воркер ещё не связывался с сервером. Задачи можно поставить в очередь.',
+            'The GPU worker has not contacted the server yet. You can still queue jobs.'],
+        stale: ['GPU-воркер давно не связывался с сервером. Задачи можно поставить в очередь.',
+            'The GPU worker has stopped checking in. You can still queue jobs.'],
+        unknown: ['Не удалось проверить состояние GPU-воркера.', 'Could not check GPU worker status.']
+    };
+    const element = document.getElementById('generator-status');
+    const message = messages[generatorStatus][globallang === 'en' ? 1 : 0];
+    if (element.textContent !== message) element.textContent = message;
 }
 
 function checkForPreviousGeneration() {
@@ -978,6 +1017,7 @@ function setLanguage(lang, persist = true) {
     console.log('[DEBUG] Смена языка на:', lang);
     const t = translations[lang] || translations.ru;
     globallang = lang;
+    renderGeneratorStatus();
     console.log("Установлен язык в глобальную переменную: " + globallang);
     
     // Обновляем тексты

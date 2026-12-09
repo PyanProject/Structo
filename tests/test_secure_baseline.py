@@ -3,6 +3,7 @@ import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, redirect_stderr
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from secrets import token_hex
@@ -11,6 +12,7 @@ import tempfile
 from threading import Barrier, Event, Lock
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from flask import Flask
 from sqlalchemy.dialects.sqlite import insert
@@ -27,6 +29,8 @@ with (
         auth_attempts, db,
     )
 
+from structo_db import GenerationJob, WorkerHeartbeat
+
 
 # SQLite's in-memory test connection is shared through request teardown.
 memory_request_lock = Lock()
@@ -41,13 +45,18 @@ def serialized_test_wsgi_app(environ, start_response):
 app.wsgi_app = serialized_test_wsgi_app
 
 
-def init_local_db():
+def init_local_db(statement_time=None):
     db.create_all()
     table = ArtifactNamespace.__table__
     statement = insert(table).values(id=1, token=token_hex(16)).on_conflict_do_nothing(
         index_elements=[table.c.id],
     )
     with db.engine.begin() as connection:
+        # SQLite test stand-in for PostgreSQL's statement clock.
+        connection.connection.driver_connection.create_function(
+            "statement_timestamp", 0,
+            lambda: (statement_time or datetime.now(timezone.utc).replace(tzinfo=None)).isoformat(" ", "microseconds"),
+        )
         connection.execute(statement)
 
 
@@ -57,6 +66,8 @@ MODEL = "demo.obj"
 
 
 class SecureBaselineTests(unittest.TestCase):
+    status_time = datetime(2026, 12, 9, 12)
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -68,7 +79,7 @@ class SecureBaselineTests(unittest.TestCase):
         self.addCleanup(active_sessions.clear)
         with app.app_context():
             self.assertEqual(db.engine.url.database, None)
-            init_local_db()
+            init_local_db(self.status_time)
             self.addCleanup(self.drop_db)
             for username in ("demo-owner", "demo-other"):
                 db.session.add(User(
@@ -79,6 +90,43 @@ class SecureBaselineTests(unittest.TestCase):
             db.session.commit()
             self.owner_id = User.query.filter_by(username="demo-owner").one().id
         self.client = app.test_client()
+
+    def test_worker_status_and_enqueue_without_heartbeat(self):
+        response = self.client.get("/check_generator_status")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "application/json")
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(response.json, {"status": "offline", "heartbeat": "missing"})
+        self.login()
+        submitted = self.post("/generate_model", {"prompt": "Synthetic blue cube"})
+        self.assertEqual(submitted.status_code, 202)
+        self.assertTrue(submitted.json["success"])
+        self.assertEqual(submitted.json["status"], "queued")
+        self.assertEqual(submitted.json["status_url"], f"/generation_progress/{submitted.json['job_id']}")
+        self.assertEqual(submitted.headers["Location"], submitted.json["status_url"])
+        with app.app_context():
+            self.assertEqual(GenerationJob.query.one().state, "queued")
+
+    def test_worker_status_requires_fresh_heartbeat_and_live_lease(self):
+        for age, lease_remaining, expected in (
+            (59, 0, {"status": "available", "heartbeat": "fresh"}),
+            (59, 1, {"status": "busy", "heartbeat": "fresh"}),
+            (60, 1, {"status": "offline", "heartbeat": "stale"}),
+            (61, 0, {"status": "offline", "heartbeat": "stale"}),
+        ):
+            with self.subTest(age=age, lease_remaining=lease_remaining), app.app_context():
+                db.session.merge(WorkerHeartbeat(id=1, last_seen_at=self.status_time - timedelta(seconds=age)))
+                job = GenerationJob.query.one_or_none()
+                if job is None:
+                    job = GenerationJob(owner_id=self.owner_id, prompt="Synthetic cube", state="running",
+                                        lease_token=uuid4(), attempts=1)
+                    db.session.add(job)
+                job.lease_expires_at = self.status_time + timedelta(seconds=lease_remaining)
+                db.session.commit()
+                response = self.client.get("/check_generator_status")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json, expected)
+                self.assertEqual(job.state, "running")
 
     @staticmethod
     def drop_db():
