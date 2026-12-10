@@ -4,7 +4,7 @@ from datetime import timedelta
 from unicodedata import category
 from uuid import UUID
 
-from flask import Blueprint, abort, g, redirect, render_template, request, url_for
+from flask import Blueprint, abort, g, jsonify, redirect, render_template, request, url_for
 from sqlalchemy import case, func, literal, null, union_all
 
 import generation_queue as queue
@@ -16,8 +16,13 @@ from structo_db import (
 
 crm = Blueprint("crm", __name__, url_prefix="/admin")
 ERROR_DETAILS = {
-    queue.LEASE_EXPIRED: "The worker lease expired before the attempt reported a result.",
-    queue.WORKER_FAILED: "The worker reported a generation or result validation failure.",
+    queue.LEASE_EXPIRED: "Время захвата задачи истекло до получения результата попытки.",
+    queue.WORKER_FAILED: "Воркер сообщил об ошибке генерации или проверки результата.",
+}
+CRM_ERROR_MESSAGES = {
+    400: "Проверьте параметры запроса.",
+    403: "Доступ к CRM разрешён только администраторам.",
+    404: "Страница или запись не найдена.",
 }
 ERROR_PERIODS = {"24h": timedelta(hours=24), "7d": timedelta(days=7)}
 JOB_STATES = ("queued", "running", "succeeded", "failed")
@@ -30,6 +35,19 @@ AUDIT_FIELDS = {
                                   "status": ("open", "closed")},
     "crm_job_retried": {"previous_attempts": int, "last_error": tuple(ERROR_DETAILS)},
 }
+
+
+@crm.errorhandler(400)
+@crm.errorhandler(403)
+@crm.errorhandler(404)
+def crm_page_error(error):
+    if request.method not in {"GET", "HEAD"}:
+        # Keep the application JSON error contract for POST requests.
+        return jsonify(success=False, message=error.description, error=error.description), error.code
+    description = CRM_ERROR_MESSAGES[error.code]
+    if error.code == 400:
+        description = error.description
+    return render_template("crm/error.html", description=description), error.code
 
 
 def audit(action, target_type, target_id, **details):
@@ -47,10 +65,10 @@ def form_text(field, label, limit, errors, *, multiline=False):
         if (character.isprintable() or category(character) == "Zs"
                 or character in "\u200c\u200d" or (multiline and character in "\n\t")):
             continue
-        errors[field] = f"Enter {label} without unsupported control or formatting characters."
+        errors[field] = f"Поле «{label}» содержит недопустимые управляющие символы или символы форматирования."
         break
     if field not in errors and (not value.strip() or len(value) > limit):
-        errors[field] = f"Enter {label} using 1 to {limit} characters."
+        errors[field] = f"Поле «{label}» должно содержать от 1 до {limit} символов."
     return value
 
 
@@ -93,6 +111,7 @@ def dashboard():
     terminal = state.in_(("succeeded", "failed"))
     metrics = db.session.execute(db.select(
         func.count().label("total"),
+        db.select(func.count(User.id)).scalar_subquery().label("user_count"),
         *(func.count().filter(state == value).label(value) for value in JOB_STATES),
         func.avg(queue_seconds).label("queue_seconds"),
         func.count(queue_seconds).label("queue_samples"),
@@ -116,9 +135,9 @@ def audit_journal():
     actor = filters["actor"]
     if actor and (not actor.isascii() or not actor.isdecimal() or len(actor) > 10
                   or not 1 <= int(actor) <= 2**31 - 1):
-        abort(400, description="Enter a valid author ID.")
+        abort(400, description="Введите корректный ID автора.")
     if filters["period"] and filters["period"] not in ERROR_PERIODS:
-        abort(400, description="Select a valid time range.")
+        abort(400, description="Выберите допустимый период.")
 
     query = db.select(AuditEvent, User.username).outerjoin(User, User.id == AuditEvent.user_id)
     if actor:
@@ -127,7 +146,7 @@ def audit_journal():
         value = filters[field]
         if value:
             if len(value) > limit or not value.isprintable():
-                abort(400, description="Enter a valid action or object filter.")
+                abort(400, description="Введите корректный фильтр действия или объекта.")
             query = query.where(getattr(AuditEvent, field) == value)
     if filters["period"]:
         query = query.where(AuditEvent.created_at >= func.statement_timestamp() - ERROR_PERIODS[filters["period"]])
@@ -140,7 +159,7 @@ def audit_journal():
     if not rows and page_number > 1:
         abort(404)
     entries = [(event, author, visible_audit_details(event)) for event, author in rows[:per_page]]
-    return render_template("crm/audit.html", entries=entries, filters=filters, actions=AUDIT_FIELDS,
+    return render_template("crm/audit.html", entries=entries, filters=filters, actions=("admin_bootstrapped", *AUDIT_FIELDS),
                            periods=ERROR_PERIODS, page=page_number, has_next=len(rows) > per_page)
 
 
@@ -150,11 +169,11 @@ def errors():
     period = request.args.get("period", "")
     job = request.args.get("job", "").strip()
     if (code and code not in ERROR_DETAILS) or (period and period not in ERROR_PERIODS):
-        abort(400, description="Select a valid error type and time range.")
+        abort(400, description="Выберите допустимый тип ошибки и период.")
     try:
         job_id = UUID(job) if job else None
     except ValueError:
-        abort(400, description="Enter a valid job ID.")
+        abort(400, description="Введите корректный ID задачи.")
     page = request.args.get("page", 1, type=int)
     if not 1 <= page <= 2**31 - 1:
         abort(404)
@@ -203,8 +222,14 @@ def render_user(user_id, *, operation=None, errors=None, ticket_id=None):
                                .order_by(CustomerNote.id.desc())).all()
     tickets = db.session.scalars(db.select(SupportTicket).filter_by(customer_id=user_id)
                                  .order_by(SupportTicket.id.desc())).all()
+    history = db.session.execute(
+        db.select(GenerationJob.id, GenerationJob.created_at,
+                  effective_job_state(func.statement_timestamp()).label("status"))
+        .where(GenerationJob.owner_id == user_id)
+        .order_by(GenerationJob.created_at.desc(), GenerationJob.id.desc()).limit(10)
+    ).all()
     values = {field: request.form.get(field, "") for field in ("tariff", "subject", "body")} if errors else {}
-    return render_template("crm/user.html", user=user, tariffs=tariffs, notes=notes, tickets=tickets,
+    return render_template("crm/user.html", user=user, tariffs=tariffs, notes=notes, tickets=tickets, history=history,
                            operation=operation, errors=errors or {}, values=values, error_ticket_id=ticket_id)
 
 
@@ -215,7 +240,7 @@ def assign_tariff(user_id):
     if 1 <= len(code) <= 20 and code.isprintable():
         tariff = db.session.scalar(db.select(Tariff).filter_by(code=code))
     if tariff is None:
-        return customer_form_error(user_id, "tariff", {"tariff": "Select an existing tariff."})
+        return customer_form_error(user_id, "tariff", {"tariff": "Выберите существующий тариф."})
     user = db.get_or_404(User, user_id, with_for_update=True)
     subscription = user.current_subscription
     if subscription is None or subscription.tariff_id != tariff.id:
@@ -233,7 +258,7 @@ def assign_tariff(user_id):
 def add_note(user_id):
     db.get_or_404(User, user_id)
     errors = {}
-    body = form_text("body", "a note", 2000, errors, multiline=True)
+    body = form_text("body", "Новая заметка", 2000, errors, multiline=True)
     if errors:
         return customer_form_error(user_id, "note", errors)
     note = CustomerNote(customer_id=user_id, author_id=g.user.id, body=body)
@@ -248,8 +273,8 @@ def add_note(user_id):
 def open_ticket(user_id):
     db.get_or_404(User, user_id)
     errors = {}
-    subject = form_text("subject", "a subject", 150, errors)
-    body = form_text("body", "a description", 2000, errors, multiline=True)
+    subject = form_text("subject", "Тема", 150, errors)
+    body = form_text("body", "Описание", 2000, errors, multiline=True)
     if errors:
         return customer_form_error(user_id, "ticket", errors)
     ticket = SupportTicket(customer_id=user_id, author_id=g.user.id, subject=subject, body=body)
@@ -267,7 +292,7 @@ def change_ticket_status(user_id, ticket_id):
         abort(404)
     status = request.form.get("status")
     if status not in {"open", "closed"}:
-        return customer_form_error(user_id, "status", {"status": "Select a valid ticket status."},
+        return customer_form_error(user_id, "status", {"status": "Выберите допустимый статус обращения."},
                                    ticket_id=ticket_id)
     if status != ticket.status:
         audit("crm_ticket_status_changed", "support_ticket", ticket.id,
@@ -292,7 +317,7 @@ def jobs():
     state = effective_job_state(now)
     status = request.args.get("status", "")
     if status and status not in JOB_STATES:
-        abort(400, description="Select a valid job status.")
+        abort(400, description="Выберите допустимый статус задачи.")
     page_number = request.args.get("page", 1, type=int)
     if not 1 <= page_number <= 2**31 - 1:
         abort(404)
@@ -315,13 +340,20 @@ def job_detail(job_id):
 def render_job(job_id, *, refresh=False, retry_error=None):
     job = db.get_or_404(GenerationJob, job_id)
     status = job.state
-    if status == "running" and job.lease_expires_at <= queue.database_time():
+    now = queue.database_time() if status == "running" else None
+    if now is not None and job.lease_expires_at <= now:
         status = "failed" if job.attempts >= queue.MAX_ATTEMPTS else "queued"
     expired = job.state == "running" and status != "running"
     error = queue.LEASE_EXPIRED if expired else job.last_error
     error_at = job.lease_expires_at if expired else job.last_error_at
+    ended_at = None
+    if status in ("succeeded", "failed"):
+        ended_at = job.lease_expires_at if expired else job.finished_at
+    elif status == "running":
+        ended_at = now
+    elapsed = (ended_at - job.first_started_at).total_seconds() if ended_at and job.first_started_at else None
     return render_template("crm/job.html", job=job, status=status, error=ERROR_DETAILS.get(error), error_at=error_at,
-                           max_attempts=queue.MAX_ATTEMPTS, retry_error=retry_error,
+                           max_attempts=queue.MAX_ATTEMPTS, retry_error=retry_error, elapsed=elapsed,
                            refresh_url=request.path if refresh else None, refresh_interval=REFRESH_INTERVAL)
 
 
@@ -330,7 +362,7 @@ def retry_job(job_id):
     queue.expire_leases(GenerationJob.id == job_id)
     job = db.get_or_404(GenerationJob, job_id, with_for_update=True)
     if job.state != "failed":
-        message = "Only failed jobs can be retried."
+        message = "Повторить можно только задачу с ошибкой."
         if request.mimetype not in {"application/x-www-form-urlencoded", "multipart/form-data"}:
             abort(409, description=message)
         db.session.rollback()

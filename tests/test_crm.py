@@ -115,8 +115,8 @@ class CRMTests(unittest.TestCase):
     def test_dashboard_aggregates_real_rows_and_omits_unknown_timings(self):
         empty = self.admin.get("/admin/")
         self.assertEqual(empty.status_code, 200)
-        for message in (b"No generation jobs yet.", b"No completed jobs yet.", b"No queue timing recorded.",
-                        b"No wall timing recorded.", b"No worker contact recorded."):
+        for message in ("Задач генерации пока нет.".encode(), "Завершённых задач пока нет.".encode(), "Нет данных об ожидании.".encode(),
+                        "Нет данных о длительности.".encode(), "Сигнал от GPU-воркера ещё не получен.".encode()):
             self.assertIn(message, empty.data)
 
         with self.app.app_context():
@@ -139,11 +139,11 @@ class CRMTests(unittest.TestCase):
 
         response = self.admin.get("/admin/dashboard")
         self.assertEqual(response.status_code, 200)
-        for metric in (b"Total jobs</dt><dd>5", b"Queued</dt><dd>1", b"Running</dt><dd>0",
-                       b"Succeeded</dt><dd>2", b"Failed</dt><dd>2", b"50.0%", b"2 of 4 completed jobs",
-                       b"20.0 s", b"80.0 s"):
+        for metric in ("Пользователи</dt><dd>3".encode(), "Всего генераций</dt><dd>5".encode(), "В очереди</dt><dd>1".encode(), "Выполняется</dt><dd>0".encode(),
+                       "Успешно</dt><dd>2".encode(), "Ошибка</dt><dd>2".encode(), "50,0%".encode(), "2 из 4 завершённых задач".encode(),
+                       "20,0 с".encode(), "80,0 с".encode()):
             self.assertIn(metric, response.data)
-        self.assertEqual(response.data.count(b"3 measured"), 2)
+        self.assertEqual(response.data.count("замеров: 3".encode()), 2)
         with self.app.app_context():
             self.assertEqual(GenerationJob.query.filter_by(state="running").count(), 1)
 
@@ -152,17 +152,17 @@ class CRMTests(unittest.TestCase):
         with self.app.app_context():
             self.assertIsNone(db.session.get(WorkerHeartbeat, 1))
         self.assertEqual(self.worker_post("claim").status_code, 204)
-        self.assertIn(b"Recently seen", self.admin.get("/admin/dashboard").data)
+        self.assertIn("На связи".encode(), self.admin.get("/admin/dashboard").data)
         with self.app.app_context():
             heartbeat = db.session.get(WorkerHeartbeat, 1)
             heartbeat.last_seen_at = database_time() - timedelta(seconds=61)
             db.session.commit()
-        self.assertIn(b"Stale", self.admin.get("/admin/dashboard").data)
+        self.assertIn("Нет свежего сигнала".encode(), self.admin.get("/admin/dashboard").data)
 
         job_id = self.submit_job()
         claim = self.worker_post("claim").json
         path = f"jobs/{job_id}"
-        self.assertIn(b"Running</dt><dd>1", self.admin.get("/admin/dashboard").data)
+        self.assertIn("Выполняется</dt><dd>1".encode(), self.admin.get("/admin/dashboard").data)
         with self.app.app_context():
             job = db.session.get(GenerationJob, UUID(job_id))
             started = job.first_started_at
@@ -183,7 +183,7 @@ class CRMTests(unittest.TestCase):
             job = db.session.get(GenerationJob, UUID(job_id))
             self.assertEqual(job.first_started_at, started)
             self.assertGreater(job.finished_at, started)
-        self.assertIn(b"100.0%", self.admin.get("/admin/dashboard").data)
+        self.assertIn("100,0%".encode(), self.admin.get("/admin/dashboard").data)
 
     def test_public_worker_status_tracks_contact_and_active_claim(self):
         public = self.app.test_client()
@@ -252,7 +252,7 @@ class CRMTests(unittest.TestCase):
             for job in GenerationJob.query.all():
                 self.assertEqual(job.first_started_at, {never_claimed: started, measured: measured_at}.get(job.id))
                 self.assertIsNotNone(job.finished_at)
-        self.assertIn(b"Submission to first claim \xc2\xb7 2 measured", self.admin.get("/admin/dashboard").data)
+        self.assertIn("От подачи до первого захвата · замеров: 2".encode(), self.admin.get("/admin/dashboard").data)
 
     def test_browser_refresh_keeps_filters_page_focus_and_recovers_after_failure(self):
         from playwright.sync_api import expect, sync_playwright
@@ -262,8 +262,13 @@ class CRMTests(unittest.TestCase):
             now = database_time()
             db.session.get(GenerationJob, oldest).created_at = now - timedelta(minutes=2)
             db.session.add_all(GenerationJob(owner_id=self.member_id, prompt="Synthetic queued job", created_at=now)
-                               for _ in range(31))
+                               for _ in range(30))
+            foreign_job = uuid4()
+            db.session.add(GenerationJob(id=foreign_job, owner_id=self.other_id,
+                                         prompt="Synthetic job for a different owner",
+                                         created_at=now + timedelta(seconds=1)))
             db.session.add(WorkerHeartbeat(id=1, last_seen_at=now))
+            db.session.get(User, self.member_id).display_name = "ДлинноеИмя" * 14
             db.session.commit()
 
         server = make_server("127.0.0.1", 0, self.app, threaded=True,
@@ -306,16 +311,16 @@ class CRMTests(unittest.TestCase):
                 self.assertEqual(claim["job_id"], str(oldest))
                 expect(oldest_link).to_have_count(0, timeout=10_000)
                 expect(page).to_have_url(jobs_url)
-                expect(page.get_by_role("navigation", name="Pages")).to_contain_text("Page 2")
+                expect(page.get_by_role("navigation", name="Страницы")).to_contain_text("Страница 2")
                 expect(pending_filter).to_have_value("failed")
                 expect(pending_filter).to_be_focused()
 
                 open_view(detail_url)
                 state = page.locator('[data-refresh-region="summary"] dt').filter(
-                    has_text="Status").locator("xpath=following-sibling::dd[1]")
-                expect(state).to_have_text("Running")
+                    has_text="Статус").locator("xpath=following-sibling::dd[1]")
+                expect(state).to_have_text("Выполняется")
                 self.assertEqual(self.worker_post(f"jobs/{oldest}/fail", claim["lease_token"]).status_code, 204)
-                expect(state).to_have_text("Queued", timeout=10_000)
+                expect(state).to_have_text("В очереди", timeout=10_000)
 
                 response = self.worker_post("claim")
                 self.assertEqual(response.status_code, 200)
@@ -324,7 +329,15 @@ class CRMTests(unittest.TestCase):
                 open_view(dashboard_url)
                 heartbeat = page.locator('[data-refresh-region="heartbeat"]')
                 refresh_error = page.locator("[data-refresh-error]")
-                expect(heartbeat).to_contain_text("Recently seen")
+                expect(heartbeat).to_contain_text("На связи")
+
+                page.evaluate("""() => {
+                    const status = document.querySelector("[data-refresh-loading]");
+                    window.crmLoadingObserved = false;
+                    new MutationObserver(() => {
+                        if (status.textContent === "Обновление данных…") window.crmLoadingObserved = true;
+                    }).observe(status, {childList: true});
+                }""")
 
                 def unavailable(route):
                     route.fulfill(status=503, body="Synthetic refresh failure")
@@ -338,20 +351,69 @@ class CRMTests(unittest.TestCase):
                     with self.app.app_context():
                         db.session.get(WorkerHeartbeat, 1).last_seen_at = database_time() - timedelta(seconds=61)
                         db.session.commit()
-                expect(refresh_error).to_contain_text("Showing the last loaded data", timeout=10_000)
-                expect(heartbeat).to_contain_text("Recently seen")
+                expect(refresh_error).to_contain_text("Показаны последние загруженные данные", timeout=10_000)
+                self.assertTrue(page.evaluate("window.crmLoadingObserved"))
+                expect(page.locator("[data-refresh-loading]")).to_be_empty()
+                expect(heartbeat).to_contain_text("На связи")
 
                 page.unroute(dashboard_url, unavailable)
-                expect(heartbeat).to_contain_text("Stale", timeout=10_000)
+                expect(heartbeat).to_contain_text("Нет свежего сигнала", timeout=10_000)
                 expect(refresh_error).to_be_empty()
                 self.assertEqual(self.worker_post(f"jobs/{oldest}/heartbeat", claim["lease_token"]).status_code, 204)
-                expect(heartbeat).to_contain_text("Recently seen", timeout=10_000)
+                expect(heartbeat).to_contain_text("На связи", timeout=10_000)
+
+                navigation = page.get_by_role("navigation", name="Разделы CRM")
+                menu = page.get_by_role("button", name="Меню")
+                for width in (360, 1280):
+                    page.set_viewport_size({"width": width, "height": 800})
+                    open_view(dashboard_url)
+                    expect(page.locator("html")).to_have_attribute("lang", "ru")
+                    if width == 360:
+                        expect(navigation).to_be_hidden()
+                        menu.press("Enter")
+                        expect(menu).to_have_attribute("aria-expanded", "true")
+                        self.assertEqual(menu.evaluate(
+                            "element => getComputedStyle(element).outlineStyle"), "solid")
+                        navigation.get_by_role("link", name="Пользователи").press("Escape")
+                        expect(navigation).to_be_hidden()
+                        expect(menu).to_be_focused()
+                        menu.press("Enter")
+                    else:
+                        expect(menu).to_be_hidden()
+                    expect(navigation).to_be_visible()
+                    expect(navigation.get_by_role("link", name="Обзор")).to_have_attribute("aria-current", "page")
+                    navigation.get_by_role("link", name="Пользователи").click()
+                    expect(page.get_by_role("table")).to_be_visible()
+                    page.get_by_role("link", name="demo-member").click()
+                    expect(page.get_by_text("ДлинноеИмя" * 14)).to_be_visible()
+                    expect(page.get_by_label("Тариф клиента")).to_be_visible()
+                    expect(page.get_by_label("Новая заметка")).to_be_visible()
+                    expect(page.get_by_role("button", name="Создать обращение")).to_be_visible()
+                    history = page.get_by_role("table", name="Последние 10 задач пользователя")
+                    expect(history).to_be_visible()
+                    expect(history.get_by_role("link")).to_have_count(10)
+                    expect(history.get_by_role("link", name=str(foreign_job))).to_have_count(0)
+                    expect(history.get_by_role("link", name=str(oldest))).to_have_count(0)
+                    for path, heading in (
+                        ("/admin/jobs", "Задачи генерации"),
+                        ("/admin/errors", "Журнал ошибок"),
+                        ("/admin/audit", "Журнал аудита"),
+                        (f"/admin/jobs/{oldest}", "Задача генерации"),
+                    ):
+                        open_view(origin + path)
+                        expect(page.get_by_role("heading", level=1)).to_have_text(heading)
+                        self.assertTrue(page.evaluate(
+                            "document.documentElement.scrollWidth <= window.innerWidth"))
+                navigation.get_by_role("button", name="Выход из аккаунта").click()
+                expect(page).to_have_url(origin + "/")
+                page.goto(dashboard_url)
+                self.assertTrue(page.url.startswith(origin + "/login?next="))
             finally:
                 browser.close()
 
     def test_error_journal_preserves_attempts_and_filters_persisted_and_elapsed_leases(self):
         journal = "/admin/errors"
-        self.assertIn(b"No generation errors recorded.", self.admin.get(journal).data)
+        self.assertIn("Ошибок генерации пока нет.".encode(), self.admin.get(journal).data)
         job_id = self.submit_job()
         job_link = f"/admin/jobs/{job_id}".encode()
         for _ in range(MAX_ATTEMPTS - 1):
@@ -384,7 +446,7 @@ class CRMTests(unittest.TestCase):
         self.assertNotIn(b"Synthetic blue cube", filtered.data)
         self.assertEqual(self.admin.get(journal, query_string={**filters, "period": "7d"})
                          .data.count(job_link), 2)
-        self.assertIn(b"No generation errors match these filters.",
+        self.assertIn("По заданным фильтрам ошибок нет.".encode(),
                       self.admin.get(journal, query_string={**filters, "job": str(uuid4())}).data)
         for invalid in ({"code": "invalid"}, {"period": "invalid"}, {"job": "invalid"}):
             self.assertEqual(self.admin.get(journal, query_string=invalid).status_code, 400)
@@ -490,7 +552,7 @@ class CRMTests(unittest.TestCase):
         path = f"{self.user_path}/tickets/{ticket_id}/status"
         self.assertEqual(self.post_form(path, status="invalid").status_code, 400)
         self.assertEqual(self.post_form(path, status="closed").status_code, 303)
-        self.assertTrue(b"Reopen ticket" in self.admin.get(self.user_path).data, "Closed ticket cannot be reopened.")
+        self.assertTrue("Открыть обращение повторно".encode() in self.admin.get(self.user_path).data, "Closed ticket cannot be reopened.")
         self.assertEqual(self.post_form(path, status="open").status_code, 303)
         with self.app.app_context():
             self.assertEqual(db.session.get(SupportTicket, ticket_id).status, "open")
@@ -507,8 +569,13 @@ class CRMTests(unittest.TestCase):
                  {"customer_id": self.member_id, "previous_status": "closed", "status": "open"}),
             ])
         journal = self.admin.get("/admin/audit").data
-        for action in (b"crm_tariff_assigned", b"crm_note_added", b"crm_ticket_opened", b"crm_ticket_status_changed"):
-            self.assertIn(b"<td>" + action + b"</td>", journal)
+        for action, label in (
+            ("crm_tariff_assigned", "Назначение тарифа"),
+            ("crm_note_added", "Добавление заметки"),
+            ("crm_ticket_opened", "Создание обращения"),
+            ("crm_ticket_status_changed", "Смена статуса обращения"),
+        ):
+            self.assertIn(f'data-action="{action}">{label}</span>'.encode(), journal)
         self.assertIn(b"previous_tariff_id", journal)
         self.assertIn(b"previous_status", journal)
         self.assertNotIn(b"Synthetic description", journal)
@@ -532,16 +599,17 @@ class CRMTests(unittest.TestCase):
         second = self.admin.get("/admin/audit", query_string={**filters, "page": 2})
         self.assertEqual(first.status_code, 200)
         self.assertEqual(second.status_code, 200)
-        action_cell = b"<td>crm_job_retried</td>"
+        action_cell = 'data-action="crm_job_retried">Повтор генерации</span>'.encode()
         self.assertEqual(first.data.count(action_cell), 30)
         self.assertEqual(second.data.count(action_cell), 1)
         self.assertIn(f"page=2&amp;actor={self.admin_id}".encode(), first.data)
         self.assertIn(b"demo-admin", first.data)
         self.assertIn(b"<time datetime=", first.data)
-        self.assertIn(b"<dt>previous_attempts</dt><dd>3</dd>", first.data)
-        self.assertIn(b"<dt>last_error</dt><dd>worker_failed</dd>", first.data)
+        self.assertIn('<dt><span data-field="previous_attempts">Попыток до повтора</span></dt><dd>3</dd>'.encode(), first.data)
+        self.assertIn(('Последняя ошибка</span></dt><dd><span class="badge badge-failed" '
+                       'data-code="worker_failed">Сбой GPU-воркера</span></dd>').encode(), first.data)
         unfiltered = self.admin.get("/admin/audit").data
-        self.assertIn(b"<td>Unavailable</td>", unfiltered)
+        self.assertIn("<td>Недоступен</td>".encode(), unfiltered)
         for value in (b"synthetic-token", b"synthetic-nested", b"synthetic-legacy-secret", b"synthetic</script>"):
             self.assertNotIn(value, unfiltered + first.data + second.data)
 
@@ -553,7 +621,7 @@ class CRMTests(unittest.TestCase):
         invalid = self.post_form(tickets, subject=subject, body=body + "\u202e")
         self.assertEqual(invalid.status_code, 400)
         self.assertIn(b'id="description-error"', invalid.data)
-        self.assertIn(b"unsupported control or formatting characters", invalid.data)
+        self.assertIn("недопустимые управляющие символы или символы форматирования".encode(), invalid.data)
         self.assertIn(subject.replace("<", "&lt;").replace(">", "&gt;").encode(), invalid.data)
         self.assertIn(b"&lt;em&gt;", invalid.data)
         self.assertNotIn(b'id="subject-error"', invalid.data)
@@ -561,7 +629,7 @@ class CRMTests(unittest.TestCase):
         invalid_note = self.post_form(notes, body=long_note)
         self.assertEqual(invalid_note.status_code, 400)
         self.assertIn(b'id="note-error"', invalid_note.data)
-        self.assertIn(b"1 to 2000 characters", invalid_note.data)
+        self.assertIn("от 1 до 2000 символов".encode(), invalid_note.data)
         self.assertIn(b"x" * 2000, invalid_note.data)
         with self.app.app_context():
             self.assertEqual(CustomerNote.query.count(), 0)
@@ -590,9 +658,9 @@ class CRMTests(unittest.TestCase):
             self.assertEqual(self.post_form(retry).status_code, 409)
             self.assertEqual(self.worker_post(f"jobs/{job_id}/fail", claim["lease_token"]).status_code, 204)
         detail = self.admin.get(path).data
-        self.assertTrue(b"worker reported a generation or result validation failure" in detail,
+        self.assertTrue("Воркер сообщил об ошибке генерации или проверки результата.".encode() in detail,
                         "Job detail is missing the worker error.")
-        self.assertTrue(b"Retry job" in detail, "Failed job is missing the retry action.")
+        self.assertTrue("Повторить генерацию".encode() in detail, "Failed job is missing the retry action.")
         self.assertTrue(claim["lease_token"].encode() not in detail, "CRM exposed the worker lease token.")
         self.assertEqual(self.admin.post(retry).status_code, 403)
 
@@ -614,9 +682,10 @@ class CRMTests(unittest.TestCase):
                              (self.admin_id, "crm_job_retried", "generation_job", job_id))
             self.assertEqual(event.details, {"previous_attempts": MAX_ATTEMPTS, "last_error": "worker_failed"})
         journal = self.admin.get("/admin/audit", query_string={"target_id": job_id}).data
-        self.assertIn(b"<td>crm_job_retried</td>", journal)
-        self.assertIn(b"<dt>last_error</dt><dd>worker_failed</dd>", journal)
-        self.assertIn(f"<dt>previous_attempts</dt><dd>{MAX_ATTEMPTS}</dd>".encode(), journal)
+        self.assertIn('data-action="crm_job_retried">Повтор генерации</span>'.encode(), journal)
+        self.assertIn(('Последняя ошибка</span></dt><dd><span class="badge badge-failed" '
+                       'data-code="worker_failed">Сбой GPU-воркера</span></dd>').encode(), journal)
+        self.assertIn(f'<dt><span data-field="previous_attempts">Попыток до повтора</span></dt><dd>{MAX_ATTEMPTS}</dd>'.encode(), journal)
         claim = self.worker_post("claim").json
         self.assertEqual((claim["job_id"], claim["attempt"]), (job_id, 1))
         self.assertEqual(self.worker_post("claim").status_code, 204)
@@ -630,7 +699,7 @@ class CRMTests(unittest.TestCase):
             job.lease_expires_at = db.func.clock_timestamp() - text("interval '1 second'")
             db.session.commit()
         path = f"/admin/jobs/{job_id}"
-        self.assertTrue(b"lease expired" in self.admin.get(path).data, "Job detail is missing the lease expiry.")
+        self.assertTrue("Время захвата задачи истекло".encode() in self.admin.get(path).data, "Job detail is missing the lease expiry.")
         with self.app.app_context():
             self.assertEqual(db.session.get(GenerationJob, UUID(job_id)).state, "running")
             self.assertEqual(AuditEvent.query.count(), 0)

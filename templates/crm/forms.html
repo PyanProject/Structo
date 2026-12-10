@@ -12,24 +12,91 @@
 
 {% macro journal_pagination(endpoint, page, has_next, filters) %}
     {% if page > 1 or has_next %}
-        <nav aria-label="Pages">
-            {% if page > 1 %}<a data-refresh-focus="previous-page" href="{{ url_for(endpoint, page=page-1, **filters) }}">Previous</a>{% endif %}
-            <span>Page {{ page }}</span>
-            {% if has_next %}<a data-refresh-focus="next-page" href="{{ url_for(endpoint, page=page+1, **filters) }}">Next</a>{% endif %}
+        <nav aria-label="Страницы">
+            {% if page > 1 %}<a data-refresh-focus="previous-page" href="{{ url_for(endpoint, page=page-1, **filters) }}">Назад</a>{% endif %}
+            <span>Страница {{ page }}</span>
+            {% if has_next %}<a data-refresh-focus="next-page" href="{{ url_for(endpoint, page=page+1, **filters) }}">Далее</a>{% endif %}
         </nav>
     {% endif %}
 {% endmacro %}
 
 {% macro pagination(page, endpoint) %}
     {% if page.pages > 1 %}
-    <nav aria-label="Pages">
-        {% if page.has_prev %}<a href="{{ url_for(endpoint, page=page.prev_num) }}">Previous</a>{% endif %}
-        <span>Page {{ page.page }} of {{ page.pages }}</span>
-        {% if page.has_next %}<a href="{{ url_for(endpoint, page=page.next_num) }}">Next</a>{% endif %}
+    <nav aria-label="Страницы">
+        {% if page.has_prev %}<a href="{{ url_for(endpoint, page=page.prev_num) }}">Назад</a>{% endif %}
+        <span>Страница {{ page.page }} из {{ page.pages }}</span>
+        {% if page.has_next %}<a href="{{ url_for(endpoint, page=page.next_num) }}">Далее</a>{% endif %}
     </nav>
     {% endif %}
 {% endmacro %}
 
 {% macro timestamp(value) %}
-    <time datetime="{{ value.isoformat() }}">{{ value.strftime('%Y-%m-%d %H:%M:%S %Z') }}</time>
+    <time datetime="{{ value.isoformat() }}">{{ value.strftime('%d.%m.%Y %H:%M:%S %Z') }}</time>
 {% endmacro %}
+
+{% macro job_label(state) -%}
+    {{ {'queued': 'В очереди', 'running': 'Выполняется', 'succeeded': 'Успешно', 'failed': 'Ошибка'}.get(state, 'Неизвестный статус') }}
+{%- endmacro %}
+
+{% macro job_badge(state) -%}
+    <span class="badge badge-{{ state }}">{{ job_label(state) }}</span>
+{%- endmacro %}
+
+{% macro role_label(role) -%}
+    {{ {'admin': 'Администратор', 'member': 'Пользователь'}.get(role, role) }}
+{%- endmacro %}
+
+{% macro tariff_label(code) -%}
+    {{ {'free': 'Бесплатный', 'pro': 'Профессиональный'}.get(code, code) }}
+{%- endmacro %}
+
+{% macro ticket_label(status) -%}
+    {{ {'open': 'Открыто', 'closed': 'Закрыто'}.get(status, 'Неизвестный статус') }}
+{%- endmacro %}
+
+{% macro error_label(code) -%}
+    {{ {'lease_expired': 'Истекло время захвата', 'worker_failed': 'Сбой GPU-воркера'}.get(code, 'Ошибка генерации') }}
+{%- endmacro %}
+
+{% macro error_badge(code) -%}
+    <span class="badge {{ 'badge-warning' if code == 'lease_expired' else 'badge-failed' }}" data-code="{{ code }}">{{ error_label(code) }}</span>
+{%- endmacro %}
+
+{% macro audit_label(action) -%}
+    {{ {
+        'admin_bootstrapped': 'Создание администратора',
+        'crm_tariff_assigned': 'Назначение тарифа',
+        'crm_note_added': 'Добавление заметки',
+        'crm_ticket_opened': 'Создание обращения',
+        'crm_ticket_status_changed': 'Смена статуса обращения',
+        'crm_job_retried': 'Повтор генерации'
+    }.get(action, 'Другое событие') }}
+{%- endmacro %}
+
+{% macro audit_badge(action) -%}
+    {% set tone = {'crm_tariff_assigned': 'running', 'crm_note_added': 'queued',
+                   'crm_ticket_opened': 'succeeded', 'crm_ticket_status_changed': 'warning',
+                   'crm_job_retried': 'running', 'admin_bootstrapped': 'warning'} %}
+    <span class="badge badge-{{ tone.get(action, 'queued') }}" data-action="{{ action }}">{{ audit_label(action) }}</span>
+{%- endmacro %}
+
+{% macro audit_target(target) -%}
+    {{ {'user': 'Пользователь', 'customer_note': 'Заметка', 'support_ticket': 'Обращение',
+        'generation_job': 'Задача генерации'}.get(target, 'Другой объект' if target else '—') }}
+{%- endmacro %}
+
+{% macro audit_field(field) -%}
+    <span data-field="{{ field }}">{{ {
+        'previous_tariff_id': 'ID предыдущего тарифа', 'tariff_id': 'ID тарифа',
+        'customer_id': 'ID клиента', 'previous_status': 'Прежний статус',
+        'status': 'Статус', 'previous_attempts': 'Попыток до повтора', 'last_error': 'Последняя ошибка'
+    }[field] }}</span>
+{%- endmacro %}
+
+{% macro audit_value(field, value) -%}
+    {% if value is none %}—
+    {%- elif field in ('previous_status', 'status') %}{{ ticket_label(value) }}
+    {%- elif field == 'last_error' %}{{ error_badge(value) }}
+    {%- else %}{{ value }}
+    {%- endif %}
+{%- endmacro %}

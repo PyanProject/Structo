@@ -1,84 +1,112 @@
 {% extends 'crm/base.html' %}
-{% from 'crm/forms.html' import csrf, field_attributes, field_error, timestamp with context %}
+{% from 'crm/forms.html' import csrf, field_attributes, field_error, timestamp, role_label, ticket_label, job_badge, tariff_label with context %}
 {% block title %}{{ user.username }}{% endblock %}
 {% block content %}
-    <h1>{{ user.username }}</h1>
-    <dl>
-        <dt>User ID</dt><dd>{{ user.id }}</dd>
-        <dt>Display name</dt><dd>{{ user.display_name or '—' }}</dd>
-        <dt>Email</dt><dd>{{ user.email }}</dd>
-        <dt>Role</dt><dd>{{ user.role }}</dd>
+    <section aria-labelledby="customer-details">
+    <h2 id="customer-details">Основные сведения</h2>
+    <dl class="details">
+        <dt>ID пользователя</dt><dd>{{ user.id }}</dd>
+        <dt>Отображаемое имя</dt><dd>{{ user.display_name or '—' }}</dd>
+        <dt>Электронная почта</dt><dd>{{ user.email }}</dd>
+        <dt>Роль</dt><dd>{{ role_label(user.role) }}</dd>
     </dl>
-
-    <section>
-        <h2>Tariff</h2>
-        <form method="post" action="{{ url_for('crm.assign_tariff', user_id=user.id) }}">
-            {{ csrf() }}
-            <label for="tariff">Customer tariff</label>
-            {% set tariff_errors = errors if operation == 'tariff' else {} %}
-            <select id="tariff" name="tariff" required{{ field_attributes('tariff', 'tariff', tariff_errors) }}>
-                {% if tariff_errors %}<option selected disabled value="">Unavailable tariff{% if values.tariff %} ({{ values.tariff }}){% endif %}</option>{% endif %}
-                {% for tariff in tariffs %}
-                    <option value="{{ tariff.code }}"{% if not tariff_errors and tariff.id == user.subscription %} selected{% endif %}>{{ tariff.code }}</option>
-                {% endfor %}
-            </select>
-            {{ field_error('tariff', tariff_errors.get('tariff')) }}
-            <button type="submit">Assign tariff</button>
-        </form>
     </section>
 
     <section>
-        <h2>Customer notes</h2>
+        <h2>Тариф и подписка</h2>
+        {% for tariff in tariffs if tariff.id == user.subscription %}
+            <p>Текущий тариф: {{ tariff_label(tariff.code) }}</p>
+        {% endfor %}
+        <p>{{ 'Подписка назначена' if user.current_subscription else 'Действует тариф по умолчанию' }}</p>
+        <form method="post" action="{{ url_for('crm.assign_tariff', user_id=user.id) }}">
+            {{ csrf() }}
+            <label for="tariff">Тариф клиента</label>
+            {% set tariff_errors = errors if operation == 'tariff' else {} %}
+            <select id="tariff" name="tariff" required{{ field_attributes('tariff', 'tariff', tariff_errors) }}>
+                {% if tariff_errors %}<option selected disabled value="">Недоступный тариф{% if values.tariff %} ({{ values.tariff }}){% endif %}</option>{% endif %}
+                {% for tariff in tariffs %}
+                    <option value="{{ tariff.code }}"{% if not tariff_errors and tariff.id == user.subscription %} selected{% endif %}>{{ tariff_label(tariff.code) }}</option>
+                {% endfor %}
+            </select>
+            {{ field_error('tariff', tariff_errors.get('tariff')) }}
+            <button type="submit">Назначить тариф</button>
+        </form>
+    </section>
+
+    <section aria-labelledby="generation-history">
+        <h2 id="generation-history">История генераций</h2>
+        {% if history %}
+            <div class="table-wrap" tabindex="0" role="region" aria-labelledby="generation-history">
+                <table>
+                    <caption>Последние 10 задач пользователя</caption>
+                    <thead><tr><th scope="col">ID задачи</th><th scope="col">Статус</th><th scope="col">Создана</th></tr></thead>
+                    <tbody>
+                    {% for job in history %}
+                        <tr>
+                            <td><a href="{{ url_for('crm.job_detail', job_id=job.id) }}">{{ job.id }}</a></td>
+                            <td>{{ job_badge(job.status) }}</td>
+                            <td>{{ timestamp(job.created_at) }}</td>
+                        </tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        {% else %}
+            <p>У пользователя пока нет задач генерации.</p>
+        {% endif %}
+    </section>
+    <section>
+        <h2>Административные заметки</h2>
         <form method="post" enctype="multipart/form-data" action="{{ url_for('crm.add_note', user_id=user.id) }}">
             {{ csrf() }}
-            <label for="note">New note</label>
+            <label for="note">Новая заметка</label>
             {% set note_errors = errors if operation == 'note' else {} %}
             <textarea id="note" name="body" rows="3" required{{ field_attributes('note', 'body', note_errors) }}>
 {{ values.body if operation == 'note' else '' }}</textarea>
             {{ field_error('note', note_errors.get('body')) }}
-            <button type="submit">Add note</button>
+            <button type="submit">Добавить заметку</button>
         </form>
         {% for note in notes %}
             <article>
-                <small>{{ timestamp(note.created_at) }} · Admin #{{ note.author_id }}</small>
+                <small>{{ timestamp(note.created_at) }} · Администратор №{{ note.author_id }}</small>
                 <p class="multiline">{{ note.body }}</p>
             </article>
         {% else %}
-            <p>No customer notes.</p>
+            <p>Заметок пока нет.</p>
         {% endfor %}
     </section>
 
     <section>
-        <h2>Support tickets</h2>
+        <h2>Обращения в поддержку</h2>
         <form method="post" enctype="multipart/form-data" action="{{ url_for('crm.open_ticket', user_id=user.id) }}">
             {{ csrf() }}
-            <label for="subject">Subject</label>
+            <label for="subject">Тема</label>
             {% set ticket_errors = errors if operation == 'ticket' else {} %}
             <input id="subject" name="subject" value="{{ values.subject if operation == 'ticket' else '' }}" required{{ field_attributes('subject', 'subject', ticket_errors) }}>
             {{ field_error('subject', ticket_errors.get('subject')) }}
-            <label for="description">Description</label>
+            <label for="description">Описание</label>
             <textarea id="description" name="body" rows="3" required{{ field_attributes('description', 'body', ticket_errors) }}>
 {{ values.body if operation == 'ticket' else '' }}</textarea>
             {{ field_error('description', ticket_errors.get('body')) }}
-            <button type="submit">Open ticket</button>
+            <button type="submit">Создать обращение</button>
         </form>
         {% for ticket in tickets %}
             <article>
                 <h3>#{{ ticket.id }} {{ ticket.subject }}</h3>
-                <small>{{ ticket.status | capitalize }} · {{ timestamp(ticket.created_at) }} · Admin #{{ ticket.author_id }}</small>
+                <small>{{ ticket_label(ticket.status) }} · {{ timestamp(ticket.created_at) }} · Администратор №{{ ticket.author_id }}</small>
                 <p class="multiline">{{ ticket.body }}</p>
                 <form method="post" action="{{ url_for('crm.change_ticket_status', user_id=user.id, ticket_id=ticket.id) }}">
                     {{ csrf() }}
                     {% set status_errors = errors if error_ticket_id == ticket.id else {} %}
                     {% set status_id = 'ticket-status-' ~ ticket.id %}
                     <button id="{{ status_id }}" name="status" type="submit" value="{{ 'closed' if ticket.status == 'open' else 'open' }}"{{ field_attributes(status_id, 'status', status_errors) }}>
-                        {{ 'Close ticket' if ticket.status == 'open' else 'Reopen ticket' }}
+                        {{ 'Закрыть обращение' if ticket.status == 'open' else 'Открыть обращение повторно' }}
                     </button>
                     {{ field_error(status_id, status_errors.get('status')) }}
                 </form>
             </article>
         {% else %}
-            <p>No support tickets.</p>
+            <p>Обращений пока нет.</p>
         {% endfor %}
     </section>
 {% endblock %}

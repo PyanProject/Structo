@@ -214,8 +214,9 @@ class GenerationQueueTests(unittest.TestCase):
             }).status_code, 403)
             failed = admin.get(detail_url)
             self.assertEqual(failed.status_code, 200)
-            self.assertIn(b"<dt>Status</dt><dd>Failed</dd>", failed.data)
-            self.assertIn(b"Retry job", failed.data)
+            self.assertIn('<dt>Статус</dt><dd><span class="badge badge-failed">Ошибка</span></dd>'.encode(),
+                          failed.data)
+            self.assertIn("Повторить генерацию".encode(), failed.data)
 
             retried = admin.post(retry_url, data={"csrf_token": admin.get_cookie("structo_csrf").value})
             self.assertEqual(retried.status_code, 303)
@@ -248,10 +249,11 @@ class GenerationQueueTests(unittest.TestCase):
 
         succeeded = admin.get(detail_url)
         self.assertEqual(succeeded.status_code, 200)
-        self.assertIn(b"<dt>Status</dt><dd>Succeeded</dd>", succeeded.data)
+        self.assertIn('<dt>Статус</dt><dd><span class="badge badge-succeeded">Успешно</span></dd>'.encode(),
+                      succeeded.data)
         dashboard = admin.get("/admin/dashboard")
         self.assertEqual(dashboard.status_code, 200)
-        self.assertIn(b"<dt>Succeeded</dt><dd>1</dd>", dashboard.data)
+        self.assertIn("<dt>Успешно</dt><dd>1</dd>".encode(), dashboard.data)
         journal = admin.get("/admin/errors", query_string={"job": job_id, "code": "worker_failed"})
         self.assertEqual(journal.status_code, 200)
         self.assertEqual(journal.data.count(f'href="{detail_url}"'.encode()), MAX_ATTEMPTS)

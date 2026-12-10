@@ -1,20 +1,21 @@
 {% extends 'crm/base.html' %}
-{% from 'crm/forms.html' import csrf, field_error, timestamp with context %}
-{% block title %}Generation job{% endblock %}
+{% from 'crm/forms.html' import csrf, field_error, timestamp, job_badge with context %}
+{% block title %}Задача генерации{% endblock %}
 {% block content %}
-    <h1 tabindex="-1" data-refresh-fallback>Generation job</h1>
-    <dl data-refresh-region="summary">
-        <dt>Job ID</dt><dd>{{ job.id }}</dd>
-        <dt>Owner</dt><dd><a data-refresh-focus="owner" href="{{ url_for('crm.user_detail', user_id=job.owner_id) }}">User #{{ job.owner_id }}</a></dd>
-        <dt>Status</dt><dd>{{ status | capitalize }}</dd>
-        <dt>Attempts</dt><dd>{{ job.attempts }} of {{ max_attempts }}</dd>
-        <dt>Created</dt><dd>{{ timestamp(job.created_at) }}</dd>
-        <dt>Prompt</dt><dd class="multiline">{{ job.prompt }}</dd>
-        <dt>Last error</dt>
+    <dl class="details panel" data-refresh-region="summary">
+        <dt>ID задачи</dt><dd>{{ job.id }}</dd>
+        <dt>Владелец</dt><dd><a data-refresh-focus="owner" href="{{ url_for('crm.user_detail', user_id=job.owner_id) }}">Пользователь №{{ job.owner_id }}</a></dd>
+        <dt>Статус</dt><dd>{{ job_badge(status) }}</dd>
+        <dt>Попытки</dt><dd>{{ job.attempts }} из {{ max_attempts }}</dd>
+        <dt>Создана</dt><dd>{{ timestamp(job.created_at) }}</dd>
+        <dt>Время с начала первой попытки</dt>
+        <dd>{{ ('%.1f' | format(elapsed) | replace('.', ',')) ~ ' с' if elapsed is not none else 'Нет данных' }}</dd>
+        <dt>Запрос</dt><dd class="multiline">{{ job.prompt }}</dd>
+        <dt>Последняя ошибка</dt>
         <dd>
             {% if error %}{{ error }}{% if error_at %} {{ timestamp(error_at) }}{% endif %}
-            {% elif status == 'failed' %}No error details were recorded.
-            {% else %}None recorded.
+            {% elif status == 'failed' %}Подробности ошибки отсутствуют.
+            {% else %}Ошибок не зарегистрировано.
             {% endif %}
         </dd>
     </dl>
@@ -23,7 +24,7 @@
               data-refresh-region="retry" data-refresh-visibility{% if status != 'failed' and not retry_error %} hidden{% endif %}>
             {{ csrf() }}
             {{ field_error('retry', retry_error) }}
-            <button id="retry" type="submit"{% if retry_error %} aria-describedby="retry-error" autofocus{% endif %}>Retry job</button>
+            <button id="retry" type="submit"{% if retry_error %} aria-describedby="retry-error" autofocus{% endif %}>Повторить генерацию</button>
         </form>
     {% endif %}
 {% endblock %}

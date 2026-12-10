@@ -1,5 +1,6 @@
+{% from 'crm/forms.html' import csrf with context %}
 <!doctype html>
-<html lang="en">
+<html lang="ru">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,25 +8,48 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='css/crm.css') }}">
 </head>
 <body>
-    <header>
-        <nav aria-label="CRM">
-            <a href="{{ url_for('crm.dashboard') }}"><strong>Structo CRM</strong></a>
-            <a href="{{ url_for('crm.dashboard') }}"{% if request.endpoint == 'crm.dashboard' %} aria-current="page"{% endif %}>Dashboard</a>
-            <a href="{{ url_for('crm.users') }}">Users</a>
-            <a href="{{ url_for('crm.jobs') }}">Generation jobs</a>
-            <a href="{{ url_for('crm.errors') }}"{% if request.endpoint == 'crm.errors' %} aria-current="page"{% endif %}>Error journal</a>
-            <a href="{{ url_for('crm.audit_journal') }}"{% if request.endpoint == 'crm.audit_journal' %} aria-current="page"{% endif %}>Audit journal</a>
-            <a href="{{ url_for('account') }}">Account</a>
+    <a class="skip-link" href="#crm-main">К основному содержимому</a>
+    <aside class="sidebar">
+        <a class="brand" href="{{ url_for('crm.dashboard') }}">Structo <span>CRM</span></a>
+        <button class="menu-toggle" type="button" aria-controls="crm-navigation" aria-expanded="true" hidden>Меню</button>
+        <nav id="crm-navigation" aria-label="Разделы CRM">
+            {% for endpoint, label, related in [
+                ('dashboard', 'Обзор', []),
+                ('users', 'Пользователи', ['user_detail', 'assign_tariff', 'add_note', 'open_ticket', 'change_ticket_status']),
+                ('jobs', 'Задачи генерации', ['job_detail', 'retry_job']),
+                ('errors', 'Журнал ошибок', []),
+                ('audit_journal', 'Журнал аудита', [])
+            ] %}
+                <a href="{{ url_for('crm.' ~ endpoint) }}"
+                   {% if request.endpoint == 'crm.' ~ endpoint %}aria-current="page"
+                   {% elif request.blueprint == 'crm' and request.endpoint[4:] in related %}aria-current="location"{% endif %}>{{ label }}</a>
+            {% endfor %}
+            <a class="site-link" href="{{ url_for('index') }}">Возврат на основной сайт</a>
+            {% if g.user and g.user.role == 'admin' %}
+                <form method="post" action="{{ url_for('logout') }}" data-crm-logout>
+                    {{ csrf() }}
+                    <button type="submit">Выход из аккаунта</button>
+                    <span class="field-error" role="status" data-logout-status></span>
+                </form>
+            {% endif %}
         </nav>
-    </header>
-    <main{% if refresh_url %} data-crm-refresh="{{ refresh_url }}" data-refresh-interval="{{ refresh_interval }}"{% endif %}>
-        {% if refresh_url %}
-            <p class="refresh-status">Auto-refresh every {{ refresh_interval }} seconds.
-                <span data-refresh-error role="status"></span>
-            </p>
-        {% endif %}
-        {% block content %}{% endblock %}
-    </main>
+    </aside>
+    <div class="workspace">
+        <header class="topbar">
+            <h1 tabindex="-1" data-refresh-fallback>{{ self.title() }}</h1>
+            {% if g.user and g.user.role == 'admin' %}<a href="{{ url_for('account') }}" aria-label="Аккаунт администратора">{{ g.user.username }}</a>{% endif %}
+        </header>
+        <main id="crm-main" tabindex="-1"{% if refresh_url %} data-crm-refresh="{{ refresh_url }}" data-refresh-interval="{{ refresh_interval }}"{% endif %}>
+            {% if refresh_url %}
+                <p class="refresh-status">Автообновление каждые {{ refresh_interval }} с.
+                    <span data-refresh-loading role="status"></span>
+                    <span data-refresh-error role="status"></span>
+                </p>
+            {% endif %}
+            {% block content %}{% endblock %}
+        </main>
+    </div>
+    <script defer src="{{ url_for('static', filename='js/crm-layout.js') }}"></script>
     {% if refresh_url %}<script defer src="{{ url_for('static', filename='js/crm-refresh.js') }}"></script>{% endif %}
 </body>
 </html>

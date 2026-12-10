@@ -4,6 +4,7 @@
 
     const interval = Number(page.dataset.refreshInterval) * 1000;
     const status = page.querySelector("[data-refresh-error]");
+    const loading = page.querySelector("[data-refresh-loading]");
     const regions = [...page.querySelectorAll("[data-refresh-region]")];
     let refreshing = false;
 
@@ -28,13 +29,14 @@
         if (focusRegion && (!focused.isConnected || focusRegion.hidden)) {
             const nextFocus = focusKey && [...focusRegion.querySelectorAll("[data-refresh-focus]")]
                 .find(element => element.dataset.refreshFocus === focusKey);
-            (nextFocus || page.querySelector("[data-refresh-fallback]"))?.focus({ preventScroll: true });
+            ((!focusRegion.hidden && nextFocus) || document.querySelector("[data-refresh-fallback]"))?.focus({ preventScroll: true });
         }
     }
 
     async function refresh() {
         if (refreshing) return;
         refreshing = true;
+        loading.textContent = "Обновление данных…";
         const controller = new AbortController();
         const deadline = window.setTimeout(() => controller.abort(), interval - 1000);
         try {
@@ -52,9 +54,10 @@
             updateRegions(next);
             status.textContent = "";
         } catch {
-            status.textContent = "Could not refresh. Showing the last loaded data. Retrying automatically.";
+            status.textContent = "Не удалось обновить данные. Показаны последние загруженные данные. Повтор произойдёт автоматически.";
         } finally {
             window.clearTimeout(deadline);
+            loading.textContent = "";
             refreshing = false;
         }
     }

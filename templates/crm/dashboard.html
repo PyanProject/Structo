@@ -1,61 +1,74 @@
 {% extends 'crm/base.html' %}
-{% from 'crm/forms.html' import timestamp %}
-{% block title %}Dashboard{% endblock %}
+{% from 'crm/forms.html' import timestamp, job_label %}
+{% block title %}Обзор{% endblock %}
 {% block content %}
-    <h1 tabindex="-1" data-refresh-fallback>Dashboard</h1>
     <section aria-labelledby="job-metrics">
-        <h2 id="job-metrics">Generation jobs</h2>
+        <h2 id="job-metrics">Задачи генерации</h2>
         <div data-refresh-region="metrics">
-        {% if not metrics.total %}<p>No generation jobs yet.</p>{% endif %}
+        {% if not metrics.total %}<p>Задач генерации пока нет.</p>{% endif %}
         <dl class="metric-grid">
-            <div><dt>Total jobs</dt><dd>{{ metrics.total }}</dd></div>
-            <div><dt>Queued</dt><dd>{{ metrics.queued }}</dd></div>
-            <div><dt>Running</dt><dd>{{ metrics.running }}</dd></div>
-            <div><dt>Succeeded</dt><dd>{{ metrics.succeeded }}</dd></div>
-            <div><dt>Failed</dt><dd>{{ metrics.failed }}</dd></div>
+            <div><dt>Пользователи</dt><dd>{{ metrics.user_count }}</dd></div>
+            <div><dt>Всего генераций</dt><dd>{{ metrics.total }}</dd></div>
+            <div><dt>В очереди</dt><dd>{{ metrics.queued }}</dd></div>
+            <div><dt>Выполняется</dt><dd>{{ metrics.running }}</dd></div>
+            <div><dt>Успешно</dt><dd>{{ metrics.succeeded }}</dd></div>
+            <div><dt>Ошибка</dt><dd>{{ metrics.failed }}</dd></div>
         </dl>
         <dl class="metric-grid">
             <div>
-                <dt>Success rate</dt>
+                <dt>Доля успеха среди завершённых</dt>
                 {% if success_rate is not none %}
-                    <dd>{{ '%.1f' | format(success_rate) }}%</dd>
-                    <dd class="metric-detail">{{ metrics.succeeded }} of {{ metrics.succeeded + metrics.failed }} completed jobs</dd>
+                    <dd>{{ '%.1f' | format(success_rate) | replace('.', ',') }}%</dd>
+                    <dd class="metric-detail">{{ metrics.succeeded }} из {{ metrics.succeeded + metrics.failed }} завершённых задач</dd>
                 {% else %}
-                    <dd class="metric-detail">No completed jobs yet.</dd>
+                    <dd class="metric-detail">Завершённых задач пока нет.</dd>
                 {% endif %}
             </div>
             <div>
-                <dt>Average queue time</dt>
+                <dt>Среднее ожидание до первого захвата</dt>
                 {% if metrics.queue_samples %}
-                    <dd>{{ '%.1f' | format(metrics.queue_seconds) }} s</dd>
-                    <dd class="metric-detail">Submission to first claim · {{ metrics.queue_samples }} measured</dd>
+                    <dd>{{ '%.1f' | format(metrics.queue_seconds) | replace('.', ',') }} с</dd>
+                    <dd class="metric-detail">От подачи до первого захвата · замеров: {{ metrics.queue_samples }}</dd>
                 {% else %}
-                    <dd class="metric-detail">No queue timing recorded.</dd>
+                    <dd class="metric-detail">Нет данных об ожидании.</dd>
                 {% endif %}
             </div>
             <div>
-                <dt>Average wall time</dt>
+                <dt>Среднее время до конечного результата</dt>
                 {% if metrics.wall_samples %}
-                    <dd>{{ '%.1f' | format(metrics.wall_seconds) }} s</dd>
-                    <dd class="metric-detail">Submission to final outcome, including retries · {{ metrics.wall_samples }} measured</dd>
+                    <dd>{{ '%.1f' | format(metrics.wall_seconds) | replace('.', ',') }} с</dd>
+                    <dd class="metric-detail">От подачи до результата с учётом ожидания и повторов · замеров: {{ metrics.wall_samples }}</dd>
                 {% else %}
-                    <dd class="metric-detail">No wall timing recorded.</dd>
+                    <dd class="metric-detail">Нет данных о длительности.</dd>
                 {% endif %}
             </div>
         </dl>
-        </div>
-        <a href="{{ url_for('crm.jobs') }}">View generation jobs</a>
-    </section>
-    <section aria-labelledby="worker-status">
-        <h2 id="worker-status">Worker heartbeat</h2>
-        <div data-refresh-region="heartbeat">
-        {% if metrics.last_seen is not none %}
-            <p><strong>{{ 'Recently seen' if recent else 'Stale' }}</strong> · Last contact {{ timestamp(metrics.last_seen) }}</p>
-            <p>Contact becomes stale after {{ stale_seconds }} seconds.</p>
-        {% else %}
-            <p>No worker contact recorded.</p>
+        {% if metrics.total %}
+            <figure class="distribution">
+                <figcaption>Распределение задач по статусам</figcaption>
+                {% for state in ('queued', 'running', 'succeeded', 'failed') %}
+                    <div class="distribution-row">
+                        <label for="distribution-{{ state }}">{{ job_label(state) }}</label>
+                        <meter id="distribution-{{ state }}" class="meter-{{ state }}" min="0"
+                               max="{{ metrics.total }}" value="{{ metrics[state] }}">{{ metrics[state] }}</meter>
+                        <span>{{ metrics[state] }}</span>
+                    </div>
+                {% endfor %}
+            </figure>
         {% endif %}
         </div>
-        <a href="{{ url_for('crm.errors') }}">View error journal</a>
+        <a href="{{ url_for('crm.jobs') }}">Открыть задачи генерации</a>
+    </section>
+    <section aria-labelledby="worker-status">
+        <h2 id="worker-status">Состояние GPU-воркера</h2>
+        <div data-refresh-region="heartbeat">
+        {% if metrics.last_seen is not none %}
+            <p><strong>{{ 'На связи' if recent else 'Нет свежего сигнала' }}</strong> · Последний сигнал {{ timestamp(metrics.last_seen) }}</p>
+            <p>Сигнал считается устаревшим через {{ stale_seconds }} с.</p>
+        {% else %}
+            <p>Сигнал от GPU-воркера ещё не получен.</p>
+        {% endif %}
+        </div>
+        <a href="{{ url_for('crm.errors') }}">Открыть журнал ошибок</a>
     </section>
 {% endblock %}

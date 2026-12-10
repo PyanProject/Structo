@@ -1,20 +1,19 @@
 {% extends 'crm/base.html' %}
-{% from 'crm/forms.html' import pagination %}
-{% block title %}Users{% endblock %}
+{% from 'crm/forms.html' import pagination, role_label %}
+{% block title %}Пользователи{% endblock %}
 {% block content %}
-    <h1>Users</h1>
-    <div class="table-wrap">
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Таблица: {{ self.title() }}">
         <table>
-            <thead><tr><th scope="col">Username</th><th scope="col">Email</th><th scope="col">Role</th></tr></thead>
+            <thead><tr><th scope="col">Имя пользователя</th><th scope="col">Электронная почта</th><th scope="col">Роль</th></tr></thead>
             <tbody>
             {% for user in page.items %}
                 <tr>
                     <td><a href="{{ url_for('crm.user_detail', user_id=user.id) }}">{{ user.username }}</a></td>
                     <td>{{ user.email }}</td>
-                    <td>{{ user.role }}</td>
+                    <td>{{ role_label(user.role) }}</td>
                 </tr>
             {% else %}
-                <tr><td colspan="3">No users found.</td></tr>
+                <tr><td colspan="3">Пользователи не найдены.</td></tr>
             {% endfor %}
             </tbody>
         </table>
