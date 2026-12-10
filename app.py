@@ -5,7 +5,7 @@ import os
 import re
 import stat
 from collections import defaultdict, deque
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from ipaddress import ip_address
 from pathlib import Path, PureWindowsPath
 from secrets import token_hex
@@ -63,14 +63,18 @@ auth_attempts_lock = Lock()
 active_sessions = {}
 active_sessions_lock = Lock()
 DUMMY_PASSWORD_HASH = generate_password_hash(token_hex(32), method="pbkdf2:sha256")
-MODEL_STEM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,139}")
-JOB_ARTIFACT = re.compile(r"job-([a-f0-9]{32})\.obj", re.IGNORECASE | re.ASCII)
+MODEL_STEM = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,139}")
+JOB_ARTIFACT = re.compile(
+    r"job-([a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.obj",
+    re.IGNORECASE | re.ASCII,
+)
+PROTECTED_PAGES = {"account", "view_model", "subscriptions"}
 WORKER_ENDPOINTS = {"worker_claim", "worker_heartbeat", "worker_fail", "worker_complete"}
 CONVERTED_EXTENSIONS = {item["extension"] for item in ModelConverter.SUPPORTED_FORMATS.values()}
 PUBLIC_ASSETS = {
     "account.js", "scripts.js", "styles.css", "subscriptions.js", "subscriptions.css", "css/crm.css",
     "css/generator.css", "css/prompt_guide.css", "js/CustomOBJLoader.js", "js/GeneratedOBJLoader.js",
-    "js/prompt_guide.js", "js/structo.js",
+    "js/prompt_guide.js", "js/structo.js", "js/model-download.js", "js/model-viewer.js",
     "pictures/mfavicon.ico", "vendor/three.min.js", "vendor/OrbitControls.js", "vendor/OBJLoader.js",
     "pictures/model-preview.svg", "pictures/demo-preview.svg",
 }
@@ -186,6 +190,9 @@ def protect_request():
         else:
             reset_session_cookie()
 
+    if g.user is None and request.method in {"GET", "HEAD"} and is_protected_page(request.endpoint):
+        return redirect(url_for("login", next=request.full_path.removesuffix("?")))
+
     if request.blueprint == crm.name:
         require_admin()
 
@@ -257,6 +264,26 @@ def require_admin():
     if user.role != "admin":
         abort(403)
     return user
+
+
+def is_protected_page(endpoint):
+    return endpoint in PROTECTED_PAGES or endpoint.startswith(f"{crm.name}.")
+
+
+def login_return_to(value):
+    if (
+        not isinstance(value, str) or not value.startswith("/") or value.startswith("//")
+        or "\\" in value or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        return None
+    try:
+        target = urlsplit(value)
+        if target.scheme or target.netloc or target.fragment or "%" in target.path:
+            return None
+        endpoint, _ = app.url_map.bind("").match(target.path, method="GET")
+    except (HTTPException, ValueError):
+        return None
+    return value if is_protected_page(endpoint) else None
 
 
 def safe_path(root, *parts):
@@ -348,12 +375,13 @@ def main_page():
 
 @app.get("/view_model")
 def view_model():
-    if g.user is None or not request.args.get("filename"):
+    if not request.args.get("filename"):
         return redirect(url_for("main_page"))
     filename = request.args["filename"]
     artifact_path(filename)
     return render_template(
         "view_model.html",
+        lang=session.get("lang", "ru"),
         prompt=artifact_prompt(filename, request.args.get("prompt", "Без описания")),
         filename=filename,
         model_url=url_for("serve_model", filename=filename),
@@ -393,7 +421,17 @@ def auth():
 
     sign_in(user, data.get("remember_me") is True)
     app.logger.info("Login accepted")
+    if "next" in data:
+        return jsonify(success=True, next=login_return_to(data["next"]) or url_for("main_page"))
     return jsonify(success=True)
+
+
+@app.get("/login")
+def login():
+    next_page = login_return_to(request.args.get("next")) or url_for("main_page")
+    if g.user is not None:
+        return redirect(next_page)
+    return render_template("login.html", next_page=next_page, lang=session.get("lang", "ru"))
 
 
 @app.post("/logout")
@@ -616,8 +654,6 @@ def email_action_unavailable():
 
 @app.get("/account")
 def account():
-    if g.user is None:
-        return redirect(url_for("main_page"))
     return render_template("account.html", lang=session.get("lang", "ru"))
 
 
@@ -631,30 +667,87 @@ def user_profile():
 @app.get("/user_models")
 def user_models():
     user = require_user()
-    records = DownloadedFile.query.filter_by(user_id=user.id).order_by(DownloadedFile.download_time.desc()).all()
-    models = []
-    for record in records:
-        try:
-            artifact_path(record.filename, converted=True)
-        except HTTPException as error:
-            if error.code == 404:
-                continue
-            raise
-        models.append({
-            "id": record.id, "filename": record.filename, "prompt": record.prompt,
-            "created_at": record.download_time.isoformat(), "converted": True,
-        })
     directory = user_artifact_directory(user)
-    for file in sorted(directory.glob("*.obj")):
-        try:
-            artifact_path(file.name)
-        except HTTPException as error:
-            if error.code == 404:
-                continue
+    jobs = GenerationJob.query.filter_by(owner_id=user.id, state="succeeded").all()
+    models = [
+        history_model(queue.filename(job.id), job.prompt, job.finished_at or job.created_at, job.id)
+        for job in jobs
+    ]
+    for file in directory.glob("*"):
+        if file.suffix.lower() != ".obj" or JOB_ARTIFACT.fullmatch(file.name):
+            continue
+        path = available_artifact(file.name)
+        if path:
+            models.append(history_model(
+                file.name, file.stem, datetime.fromtimestamp(path.stat().st_mtime, timezone.utc),
+            ))
+
+    sources = defaultdict(list)
+    for model in models:
+        for fmt, info in ModelConverter.SUPPORTED_FORMATS.items():
+            filename = f"{Path(model['filename']).stem}_{fmt}{info['extension']}"
+            sources[filename].append(model)
+
+    # Keep one entry per file. Older records lack an explicit source and may repeat.
+    records = DownloadedFile.query.filter_by(user_id=user.id).order_by(
+        DownloadedFile.download_time.desc().nulls_last(), DownloadedFile.id.desc(),
+    )
+    latest = {}
+    for record in records:
+        latest.setdefault(record.filename, record)
+
+    try:
+        converted_root = safe_path(directory, "converted")
+    except HTTPException as error:
+        if error.code != 404:
             raise
-        prompt = artifact_prompt(file.name, file.stem)
-        models.append({"filename": file.name, "prompt": prompt, "converted": False})
-    return jsonify(success=True, models=models)
+        return jsonify(success=True, models=sort_history(models))
+
+    for file in converted_root.glob("*"):
+        path = available_artifact(file.name, converted=True)
+        if not path:
+            continue
+        download_url = url_for("download_converted_file", filename=file.name)
+        parents = sources[file.name]
+        if len(parents) == 1:
+            parents[0]["formats"].append({"extension": file.suffix.lower(), "download_url": download_url})
+            continue
+        record = latest.get(file.name)
+        created_at = record.download_time if record else None
+        models.append({
+            "id": f"converted:{file.name}", "filename": file.name,
+            "prompt": (record.prompt if record else None) or file.stem,
+            "created_at": (created_at or datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)).isoformat(),
+            "converted": True, "download_url": download_url,
+            "formats": [],
+        })
+    return jsonify(success=True, models=sort_history(models))
+
+
+def available_artifact(filename, *, converted=False):
+    try:
+        return artifact_path(filename, converted=converted)
+    except HTTPException as error:
+        if error.code != 404:
+            raise
+        return None
+
+
+def history_model(filename, prompt, created_at, job_id=None):
+    available = available_artifact(filename)
+    return {
+        "id": str(job_id) if job_id else f"obj:{filename}", "filename": filename, "prompt": prompt,
+        "created_at": created_at.isoformat(), "converted": False, "formats": [],
+        "model_url": url_for("serve_model", filename=filename) if available else None,
+        "view_url": url_for("view_model", filename=filename) if available else None,
+        "download_url": url_for("download_model", filename=filename) if available else None,
+    }
+
+
+def sort_history(models):
+    for model in models:
+        model["formats"].sort(key=lambda entry: (entry["extension"], entry["download_url"]))
+    return sorted(models, key=lambda model: (model["created_at"], model["id"]), reverse=True)
 
 
 @app.post("/change_password")
@@ -703,8 +796,6 @@ def update_profile():
 
 @app.get("/subscriptions")
 def subscriptions():
-    if g.user is None:
-        return redirect(url_for("main_page"))
     return render_template("subscriptions.html", subscription=g.user.subscription)
 
 

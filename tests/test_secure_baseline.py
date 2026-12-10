@@ -520,6 +520,29 @@ class SecureBaselineTests(unittest.TestCase):
                                    client=app.test_client()).status_code, 200)
         self.assertTrue(self.client.get("/auth_status").json["authenticated"])
 
+    def test_html_sign_in_returns_to_local_page_after_session_expiry(self):
+        self.stage_model()
+        target = f"/view_model?filename={MODEL}"
+        next_response = self.client.get(target)
+        self.assertEqual(next_response.status_code, 302)
+        self.assertEqual(self.client.get(next_response.location).status_code, 200)
+        credentials = {"action": "login", "username": "demo-owner", "password": PASSWORD}
+        signed_in = self.post("/auth", {**credentials, "next": target})
+        self.assertEqual(signed_in.json, {"success": True, "next": target})
+        self.assertEqual(self.client.get(target).status_code, 200)
+
+        with self.client.session_transaction() as browser_session:
+            active_sessions[browser_session["auth_id"]] = 0
+        expired = self.client.get("/account")
+        self.assertEqual(expired.location, "/login?next=/account")
+        self.assertEqual(self.client.get("/user_models").status_code, 401)
+        self.assertEqual(self.client.get(f"/models/{MODEL}").status_code, 401)
+        self.assertEqual(self.client.get(expired.location).status_code, 200)
+        for unsafe in ("https://example.invalid/account", "//example.invalid", r"/\example.invalid", "/%2fexample.invalid"):
+            with self.subTest(unsafe=unsafe):
+                result = self.post("/auth", {**credentials, "next": unsafe})
+                self.assertEqual(result.json["next"], "/generate")
+
     def test_private_artifact_and_conversion_round_trip(self):
         self.stage_model()
         for path in (f"/models/{MODEL}", f"/download_model/{MODEL}", "/download_converted/demo_stl.stl"):

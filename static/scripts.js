@@ -3,6 +3,8 @@ let scene, camera, renderer, controls, loadedModel;
 let isModelLoaded = false;
 let generationInProgress = false;
 let lastGeneratedPrompt = '';
+let loadedModelUrl = null;
+let refreshModelUrl = null;
 let modelLoadSequence = 0;
 let generatedModelRequest;
 const jobIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -62,47 +64,6 @@ document.addEventListener('DOMContentLoaded', function() {
         }, 3700);
     }
 
-    const accountLink = document.getElementById('account-link');
-    if (accountLink) {
-        let hoverTimer = null;
-        accountLink.addEventListener('mouseenter', function() {
-            if (accountLink.getAttribute('data-authenticated') === 'true') {
-                hoverTimer = setTimeout(() => {
-                    if (typeof accountLink.onclick === 'function') {
-                        accountLink.onclick();
-                    }
-                }, 200);
-            }
-        });
-        accountLink.addEventListener('mouseleave', function(event) {
-            if (hoverTimer) {
-                clearTimeout(hoverTimer);
-                hoverTimer = null;
-            }
-            // Проверяем, ушёл ли курсор на user-menu
-            const userMenu = document.getElementById('user-menu');
-            let toElement = event.relatedTarget || event.toElement;
-            if (userMenu && userMenu.style.display === 'block') {
-                if (userMenu.contains(toElement)) {
-                    // Курсор ушёл на меню — не закрываем
-                    return;
-                }
-                if (typeof accountLink.onclick === 'function') {
-                    accountLink.onclick();
-                }
-            }
-        });
-    }
-
-    // Обработчик для кнопки 'Подписки' на главной (теперь это button)
-    const subsBtn = document.getElementById('subs-link-btn');
-    if (subsBtn) {
-        subsBtn.addEventListener('click', function(e) {
-            console.log('Клик по кнопке Подписки');
-            handleSubscriptionsClick();
-        });
-    }
-    
 });
 
 // После загрузки DOM проверяем возможную генерацию
@@ -111,28 +72,6 @@ document.addEventListener('DOMContentLoaded', async () => {
     const loaderOverlay = document.getElementById('loader-overlay');
     if (loaderOverlay) {
         loaderOverlay.style.display = 'flex';
-    }
-    
-    const pageReloaded = performance.navigation.type === 1;
-    const remembered = sessionStorage.getItem('remembered') === 'true';
-
-    // Проверяем статус авторизации на сервере
-    try {
-        const response = await fetch('/auth_status');
-        const data = await response.json();
-
-        const accountLink = document.getElementById('account-link');
-        if (data.authenticated) {
-            console.log('[DEBUG] Пользователь авторизован на сервере.');
-            updateUserUI(data.username);
-            accountLink.onclick = toggleUserMenu;
-        } else {
-            console.log('[DEBUG] Пользователь не авторизован на сервере.');
-            accountLink.textContent = 'Аккаунт';
-            accountLink.onclick = openModal;
-        }
-    } catch (error) {
-        console.error('Ошибка проверки авторизации:', error);
     }
     
     // Скрываем анимацию загрузки через 3 секунды
@@ -224,6 +163,9 @@ function setupEventListeners() {
     const promptInput = document.getElementById('search-input');
     const savedJob = document.getElementById('saved-generation-job');
     savedJob?.addEventListener('change', updateGenerationLink);
+    document.getElementById('refresh-button')?.addEventListener('click', () => {
+        if (refreshModelUrl) loadModelWithRetry(`${refreshModelUrl}?t=${Date.now()}`);
+    });
 
     
 
@@ -339,7 +281,8 @@ function checkForPreviousGeneration() {
         generateModel('', jobId);
         return;
     }
-    const model = localModelUrl(localStorage.getItem('lastModelUrl'));
+    const saved = sessionStorage.getItem('lastModelUrl') ?? localStorage.getItem('lastModelUrl');
+    const model = localModelUrl(saved);
     if (model) loadModelWithRetry(model.pathname);
 }
 
@@ -374,7 +317,9 @@ async function generateModel(prompt, jobId = null) {
     updateSavedGenerations();
     document.getElementById('error-message').style.display = 'none';
     document.getElementById('download-button').style.display = 'none';
-    document.getElementById('refresh-button')?.remove();
+    setRefreshModel(null);
+    setModelLoadStatus('');
+    lastGeneratedPrompt = '';
     modelLoadSequence++;
     generatedModelRequest?.abort();
     removeLoadedModel();
@@ -429,8 +374,8 @@ async function generateModel(prompt, jobId = null) {
                 if (!model) throw new Error();
                 updateSavedGenerations(jobId, false);
                 lastGeneratedPrompt = job.prompt;
+                sessionStorage.setItem('lastModelUrl', model.pathname);
                 localStorage.setItem('lastModelUrl', model.pathname);
-                addRefreshButton(model.pathname, true);
                 loadModelWithRetry(model.pathname);
                 return;
             }
@@ -461,7 +406,8 @@ async function generateModel(prompt, jobId = null) {
 function localModelUrl(value) {
     try {
         const url = new URL(value, window.location.origin);
-        if (url.origin === window.location.origin && /^\/models\/[a-z0-9][a-z0-9_-]*\.obj$/i.test(url.pathname)) {
+        if (url.origin === window.location.origin && /^\/models\/[a-z0-9_-]+\.obj$/i.test(url.pathname) &&
+            !url.username && !url.password && !url.hash) {
             return url;
         }
     } catch {
@@ -479,15 +425,10 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
         return;
     }
     modelUrl = url.pathname + url.search;
+    setRefreshModel(null);
+    setModelLoadStatus(globallang === 'en' ? 'Loading model…' : 'Загрузка модели…');
 
     let retries = 0;
-    
-    // Проверяем, определен ли URL
-    if (!modelUrl) {
-        console.error('Ошибка: URL модели не определен');
-        showError('Ошибка: URL модели не определен');
-        return;
-    }
     
     // Сразу скрываем сообщение об ошибке при любой попытке загрузки модели
     const errorElement = document.getElementById('error-message');
@@ -510,7 +451,10 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
             modelUrl,
             // Обработчик успешной загрузки
             (object) => {
-                if (sequence !== modelLoadSequence) return;
+                if (sequence !== modelLoadSequence) {
+                    disposeModel(object);
+                    return;
+                }
                 console.log('Модель успешно загружена');
                 
                 // Удаляем старую модель, если есть
@@ -519,15 +463,13 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 // Устанавливаем смещение для центрирования объекта
                 const box = new THREE.Box3().setFromObject(object);
                 const center = box.getCenter(new THREE.Vector3());
-                object.position.set(-center.x, -center.y, -center.z);
-                
+
                 // Нормализуем размер объекта
                 const size = box.getSize(new THREE.Vector3());
                 const maxDim = Math.max(size.x, size.y, size.z);
-                if (maxDim > 2) {
-                    const scale = 2 / maxDim;
-                    object.scale.set(scale, scale, scale);
-                }
+                const scale = maxDim > 2 ? 2 / maxDim : 1;
+                object.scale.setScalar(scale);
+                object.position.copy(center).multiplyScalar(-scale);
                 
                 // Применяем материал к объекту с учетом вершинных цветов
                 if (!generated) object.traverse((child) => {
@@ -562,6 +504,10 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 scene.add(object);
                 loadedModel = object;
                 isModelLoaded = true;
+                loadedModelUrl = url.pathname;
+                sessionStorage.setItem('lastModelUrl', loadedModelUrl);
+                setRefreshModel(loadedModelUrl);
+                setModelLoadStatus(globallang === 'en' ? 'Model loaded.' : 'Модель загружена.');
                 
                 // Сбрасываем камеру
                 resetCamera();
@@ -604,7 +550,8 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 } else {
                     console.error('Превышено число попыток загрузки модели');
                     
-                    showError('Не удалось загрузить модель');
+                    setRefreshModel(url.pathname);
+                    setModelLoadStatus(globallang === 'en' ? 'Could not load the model.' : 'Не удалось загрузить модель.');
                 }
             },
             request?.signal
@@ -615,272 +562,38 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
     attemptLoad();
 }
 
-// Добавление кнопки обновления модели
-function addRefreshButton(modelUrl, useLargeButton = false) {
-    console.log('Добавление кнопки обновления для URL:', modelUrl);
-    
-    // Удаляем существующую кнопку, если она есть
-    const existingButton = document.getElementById('refresh-button');
-    if (existingButton && existingButton.parentNode) {
-        existingButton.parentNode.removeChild(existingButton);
-    }
-    
-    // Создаем новую кнопку
-    const refreshButton = document.createElement('button');
-    refreshButton.id = 'refresh-button';
-    
-    // Используем большую кнопку, если запрошено
-    if (useLargeButton) {
-        refreshButton.className = 'refresh-btn-large';
-        refreshButton.innerHTML = `
-            <div style="display: flex; align-items: center; justify-content: center; width: 100%;">
-                <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right: 8px;">
-                    <path d="M23 4v6h-6"></path>
-                    <path d="M1 20v-6h6"></path>
-                    <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"></path>
-                    <path d="M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-                </svg>
-                Обновить модель
-            </div>
-        `;
-    } else {
-        refreshButton.className = 'refresh-btn';
-        refreshButton.innerHTML = `
-            <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M23 4v6h-6"></path>
-                <path d="M1 20v-6h6"></path>
-                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10"></path>
-                <path d="M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
-            </svg>
-        `;
-    }
-    
-    refreshButton.title = 'Обновить модель';
-    refreshButton.style.display = 'flex'; // Гарантируем, что кнопка видима
-    
-    // Добавляем обработчик нажатия
-    refreshButton.onclick = function() {
-        console.log('Нажата кнопка обновления модели');
-        
-        // Показываем сообщение об обновлении
-        const infoMessage = document.getElementById('info-message');
-        infoMessage.textContent = 'Обновление модели...';
-        infoMessage.style.display = 'block';
-        
-        // Удаляем текущую модель из сцены
-        removeLoadedModel();
-        
-        // Загружаем модель с новым временным параметром
-        const refreshedUrl = modelUrl.split('?')[0] + '?t=' + new Date().getTime();
-        console.log('Обновление модели с URL:', refreshedUrl);
-        
-        // Загружаем модель с повторными попытками
-        loadModelWithRetry(refreshedUrl);
-        
-        // Обновляем сообщение через несколько секунд
-        setTimeout(() => {
-            infoMessage.innerHTML = `
-                <strong style="font-size: 18px; color: #6B5CE7;">Модель обновлена!</strong><br>
-                Если вы все еще видите заглушку, значит генерация еще не завершена.<br>
-                <div style="margin-top: 10px; font-weight: bold;">
-                    Подождите еще 1-2 минуты и нажмите кнопку обновления снова.
-                </div>
-            `;
-        }, 2000);
-    };
-    
-    // Добавляем кнопку в контейнер с результатом
-    const resultBox = document.getElementById('result-box');
-    if (resultBox) {
-        if (useLargeButton) {
-            // Создаем контейнер для большой кнопки под 3D-вьювером
-            const buttonContainer = document.createElement('div');
-            buttonContainer.style.width = '100%';
-            buttonContainer.style.textAlign = 'center';
-            buttonContainer.style.marginTop = '15px';
-            buttonContainer.appendChild(refreshButton);
-            resultBox.appendChild(buttonContainer);
-        } else {
-            resultBox.appendChild(refreshButton);
-        }
-        console.log('Кнопка обновления добавлена в DOM');
-    } else {
-        console.error('Элемент result-box не найден!');
-    }
+function setModelLoadStatus(message) {
+    const status = document.getElementById('model-load-status');
+    if (status) status.textContent = message;
 }
 
-// Сброс положения камеры
+function setRefreshModel(modelUrl) {
+    refreshModelUrl = modelUrl;
+    const button = document.getElementById('refresh-button');
+    if (button) button.disabled = !modelUrl;
+}
+
 function resetCamera() {
-    camera.position.set(0, 0, 5);
-    controls.reset();
+    if (camera && controls) fitModel(camera, controls, loadedModel);
 }
 
-// Удаление загруженной модели
 function removeLoadedModel() {
+    loadedModelUrl = null;
     if (isModelLoaded && loadedModel) {
         scene.remove(loadedModel);
-        loadedModel.traverse(child => {
-            child.geometry?.dispose();
-            const materials = Array.isArray(child.material) ? child.material : [child.material];
-            materials.forEach(material => material?.dispose());
-        });
+        disposeModel(loadedModel);
         loadedModel = null;
         isModelLoaded = false;
     }
 }
 
-// Скачивание 3D модели
 function downloadModel() {
-    const model = localModelUrl(localStorage.getItem('lastModelUrl'));
-    if (!model) {
-        showError('Ошибка: модель недоступна');
-        return;
-    }
-    const filename = model.pathname.split('/').pop();
-    function downloadOriginal() {
-        window.location.href = `/download_model/${filename}`;
-    }
-
-    fetch('/api/formats')
-        .then(response => response.json())
-        .then(data => {
-            if (data.formats && data.formats.length > 0) {
-                showFormatSelectModal(filename, data.formats);
-            } else {
-                downloadOriginal();
-            }
-        })
-        .catch(downloadOriginal);
-}
-
-// Показать модальное окно выбора формата
-function showFormatSelectModal(filename, formats) {
-    console.log('Показываем модальное окно выбора формата для файла:', filename);
-    console.log('Доступные форматы:', formats);
-    
-    const modalOverlay = document.getElementById('format-select-modal-overlay');
-    if (!modalOverlay) {
-        console.error('Элемент format-select-modal-overlay не найден в DOM');
-        return;
-    }
-    
-    const formatsContainer = document.getElementById('formats-container');
-    if (!formatsContainer) {
-        console.error('Элемент formats-container не найден в DOM');
-        return;
-    }
-    
-    // Очищаем контейнер форматов
-    formatsContainer.innerHTML = '';
-    
-    // Добавляем карточки для каждого формата
-    formats.forEach(format => {
-        const card = document.createElement('div');
-        card.className = 'format-card';
-        card.dataset.format = format.id;
-        
-        // Создаем иконку формата
-        const icon = document.createElement('div');
-        icon.className = 'format-icon';
-        icon.textContent = format.extension.replace('.', '').toUpperCase();
-        
-        // Создаем название формата
-        const name = document.createElement('div');
-        name.className = 'format-name';
-        name.textContent = format.name;
-        
-        // Создаем расширение формата
-        const ext = document.createElement('div');
-        ext.className = 'format-ext';
-        ext.textContent = format.extension;
-        
-        // Добавляем элементы в карточку
-        card.appendChild(icon);
-        card.appendChild(name);
-        card.appendChild(ext);
-        
-        // Добавляем обработчик клика
-        card.addEventListener('click', () => {
-            // Удаляем выделение со всех карточек
-            document.querySelectorAll('.format-card').forEach(c => c.classList.remove('selected'));
-            
-            // Выделяем выбранную карточку
-            card.classList.add('selected');
-            
-            // Конвертируем и скачиваем файл
-            convertAndDownload(filename, format.id);
-        });
-        
-        // Добавляем карточку в контейнер
-        formatsContainer.appendChild(card);
-    });
-    
-    // Показываем модальное окно
-    modalOverlay.style.display = 'flex';
-    modalOverlay.style.justifyContent = 'center';
-    modalOverlay.style.alignItems = 'center';
-}
-
-// Закрыть модальное окно выбора формата
-function closeFormatSelectModal() {
-    const modalOverlay = document.getElementById('format-select-modal-overlay');
-    if (modalOverlay) {
-        modalOverlay.style.display = 'none';
-    } else {
-        console.error('Элемент format-select-modal-overlay не найден');
-    }
-}
-
-// Конвертировать и скачать файл
-function convertAndDownload(filename, format) {
-    // Показываем индикатор загрузки
-    const progressContainer = document.getElementById('progress-container');
-    const progressText = document.getElementById('progress-text');
-    
-    if (progressContainer && progressText) {
-        progressContainer.style.display = 'block';
-        progressText.textContent = `Конвертация в формат ${format.toUpperCase()}...`;
-    }
-    
-    // Закрываем модальное окно
-    closeFormatSelectModal();
-    
-    // Отправляем запрос на конвертацию
-    structoPost(`/api/convert/${filename}`, {
-        body: JSON.stringify({
-            format: format,
-            prompt: lastGeneratedPrompt || 'Без описания'
-        })
-    })
-    .then(response => response.json())
-    .then(data => {
-        // Скрываем индикатор загрузки
-        if (progressContainer) {
-            progressContainer.style.display = 'none';
-        }
-        
-        if (data.success) {
-            // Создаем временную ссылку для скачивания
-            const link = document.createElement('a');
-            link.href = `/download_converted/${data.filename}`;
-            link.download = data.filename;
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-        } else {
-            console.error('Ошибка при конвертации:', data.error);
-            showError(`Ошибка при конвертации: ${data.error}`);
-        }
-    })
-    .catch(error => {
-        // Скрываем индикатор загрузки
-        if (progressContainer) {
-            progressContainer.style.display = 'none';
-        }
-        
-        console.error('Ошибка при конвертации:', error);
-        showError('Ошибка при конвертации');
-    });
+    const modelUrl = loadedModelUrl;
+    if (!modelUrl) return;
+    const sequence = modelLoadSequence;
+    const filename = modelUrl.split('/').pop();
+    return chooseModelFormat(filename, lastGeneratedPrompt, () =>
+        sequence === modelLoadSequence && modelUrl === loadedModelUrl);
 }
 
 // Функция для отображения ошибки
@@ -944,66 +657,6 @@ function switchToLogin() {
         document.getElementById('login-password').placeholder = 'Password';
     }
     
-}
-
-// Функция для обновления интерфейса после логина
-function updateUserUI(username) {
-    const accountLink = document.getElementById('account-link');
-    accountLink.onclick = toggleUserMenu;
-    
-    // Создаем выпадающее меню
-    let userMenu = document.getElementById('user-menu');
-    if (!userMenu) {
-        userMenu = document.createElement('div');
-        userMenu.id = 'user-menu';
-        userMenu.style.display = 'none';
-        userMenu.style.position = 'absolute';
-        userMenu.style.top = '40px';
-        userMenu.style.right = '20px';
-        userMenu.style.background = 'var(--bg-secondary)';
-        userMenu.style.boxShadow = '0px 4px 12px rgba(0,0,0,0.2)';
-        userMenu.style.borderRadius = '8px';
-        userMenu.style.padding = '15px';
-        userMenu.style.zIndex = '1000';
-        userMenu.style.minWidth = '180px';
-
-        userMenu.innerHTML = `
-            <button id="profile-button" class="btn-secondary" style="display:block; width:100%; margin-bottom:10px;">Личный кабинет</button>
-            <button id="logout-button" class="btn-secondary" style="display:block; width:100%;">Выйти</button>
-        `;
-        document.querySelector('.header-right').appendChild(userMenu);
-        userMenu.addEventListener('mouseleave', event => {
-            if (!accountLink.contains(event.relatedTarget)) {
-                userMenu.style.display = 'none';
-            }
-        });
-
-        // Кнопка выхода
-        document.getElementById('logout-button').onclick = () => {
-            structoPost('/logout')
-                .then(() => {
-                    //alert('Вы вышли из системы');
-                    window.location.reload();
-                })
-                .catch(error => console.error('Ошибка при выходе:', error));
-        };
-
-        // Кнопка "Личный кабинет"
-        document.getElementById('profile-button').onclick = () => {
-            window.location.href = '/account';
-        };
-    }
-}
-
-// Переключение видимости меню пользователя
-function toggleUserMenu() {
-    console.log('Переключение видимости меню пользователя');
-    const userMenu = document.getElementById('user-menu');
-    if (userMenu.style.display === 'none') {
-        userMenu.style.display = 'block';
-    } else {
-        userMenu.style.display = 'none';
-    }
 }
 
 // Обновляем UI после логина
@@ -1104,6 +757,7 @@ function setLanguage(lang, persist = true) {
     console.log('[DEBUG] Смена языка на:', lang);
     const t = translations[lang] || translations.ru;
     globallang = lang;
+    document.documentElement.lang = lang;
     renderGeneratorStatus();
     console.log("Установлен язык в глобальную переменную: " + globallang);
     
@@ -1150,24 +804,7 @@ function setLanguage(lang, persist = true) {
     const preference = persist ? structoPost('/set_language', {
         body: JSON.stringify({ lang }),
     }) : Promise.resolve();
-    preference.then(() => {
-        // После смены языка проверяем статус авторизации
-        return fetch('/auth_status');
-    })
-    .then(response => response.json())
-    .then(data => {
-        const accountLink = document.getElementById('account-link');
-        if (data.authenticated) {
-            // Если пользователь авторизован, обновляем интерфейс
-            accountLink.textContent = t.myAccount;
-            updateUserUI(data.username);
-        } else {
-            // Если пользователь не авторизован, отображаем "Аккаунт"
-            accountLink.textContent = t.accountLink;
-            accountLink.onclick = openModal;
-        }
-    })
-    .catch(error => console.error('Ошибка при смене языка или проверке авторизации:', error));
+    preference.catch(error => console.error('Ошибка при смене языка:', error));
 }
 
 // Функция для открытия модального окна восстановления пароля
@@ -1224,56 +861,6 @@ document.addEventListener('DOMContentLoaded', function() {
         };
     }
 });
-
-// Проверка статуса авторизации при загрузке страницы
-document.addEventListener('DOMContentLoaded', function() {
-    // Проверяем авторизацию
-    checkAuthStatus();
-    
-    // ... existing code ...
-});
-
-// Функция проверки статуса авторизации
-function checkAuthStatus() {
-    fetch('/auth_status')
-        .then(response => response.json())
-        .then(data => {
-            const accountLink = document.getElementById('account-link');
-            if (accountLink) {
-                if (data.authenticated) {
-                    accountLink.textContent = 'Мой кабинет';
-                    setAccountLinkAuthStatus(true);
-                } else {
-                    accountLink.textContent = 'Аккаунт';
-                    accountLink.onclick = openModal;
-                    setAccountLinkAuthStatus(false);
-                }
-            }
-        })
-        .catch(error => {
-            console.error('Ошибка при проверке авторизации:', error);
-        });
-}
-
-// Функция для установки статуса аутентификации на account-link
-function setAccountLinkAuthStatus(isAuthenticated) {
-    const accountLink = document.getElementById('account-link');
-    if (accountLink) {
-        accountLink.setAttribute('data-authenticated', isAuthenticated ? 'true' : 'false');
-    }
-}
-
-function handleSubscriptionsClick() {
-    fetch('/auth_status')
-        .then(r => r.json())
-        .then(data => {
-            if (!data.authenticated) {
-                openModal();
-            } else {
-                window.location.href = '/subscriptions';
-            }
-        });
-}
 
 async function getCurrentLanguage(need_update = "True") {
 

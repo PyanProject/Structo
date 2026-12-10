@@ -1,0 +1,6 @@
+<div class="viewer-controls">
+    <p>{{ 'Mouse: drag to rotate, scroll to zoom, right-drag to pan. Touch: drag with one finger to rotate, pinch to zoom, drag with two fingers to pan.' if lang == 'en' else 'Мышь: перетаскивание вращает, колесо меняет масштаб, правая кнопка перемещает. На экране: один палец вращает, щипок меняет масштаб, два пальца перемещают.' }}</p>
+    <button id="reset-camera" type="button" class="user-action" data-action="reset-camera">{{ 'Reset view' if lang == 'en' else 'Сбросить вид' }}</button>
+    <button id="refresh-button" type="button" class="user-action" disabled>{{ 'Reload model' if lang == 'en' else 'Обновить модель' }}</button>
+</div>
+<p id="model-load-status" role="status"></p>

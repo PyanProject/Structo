@@ -1,0 +1,11 @@
+<dialog id="format-select-modal" aria-labelledby="format-modal-title">
+    <form id="format-select-form">
+        <h2 id="format-modal-title">{{ 'Download format' if lang == 'en' else 'Формат скачивания' }}</h2>
+        <div id="formats-container" class="formats-container" role="radiogroup" aria-labelledby="format-modal-title"></div>
+        <div class="modal-footer">
+            <button type="button" class="user-action" data-action="close-format">{{ 'Cancel' if lang == 'en' else 'Отмена' }}</button>
+            <button type="submit" class="user-action">{{ 'Download' if lang == 'en' else 'Скачать' }}</button>
+        </div>
+    </form>
+</dialog>
+<p id="format-download-status" class="download-status" role="status"></p>

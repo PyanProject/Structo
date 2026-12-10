@@ -4,7 +4,8 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '../static/scripts.js'), 'utf8');
+const source = ['../static/js/model-download.js', '../static/scripts.js']
+    .map(file => fs.readFileSync(path.join(__dirname, file), 'utf8')).join('\n');
 const jobId = 'c0ffee00-1000-4000-8000-000000000001';
 const statusPath = '/generation_progress/' + jobId;
 const response = (status, body) => ({
@@ -125,6 +126,86 @@ test('a brief transport failure recovers and pause only aborts the local status 
     assert.match(sandbox.document.getElementById('error-message').textContent, /Tracking paused/);
     assert.equal(sandbox.sessionStorage.getItem('savedGenerationIds'), jobId);
     assert.equal(sandbox.document.getElementById('generate-button').disabled, false);
+});
+
+test('uses the displayed model and downloads the selected conversion response', async () => {
+    const formats = [{ id: 'stl', extension: '.stl' }, { id: 'obj', extension: '.obj' }];
+    const downloads = [];
+    const fetches = {
+        async fetch(url) {
+            assert.equal(url, '/api/formats');
+            return response(200, { formats });
+        },
+        async structoPost(url, options) {
+            assert.match(url, /^\/api\/convert\/(selected|other)\.obj$/);
+            assert.equal(JSON.parse(options.body).format, 'stl');
+            const filename = url.split('/').pop().replace('.obj', '_stl.stl');
+            return response(200, {
+                success: true, filename, url: `/download_converted/${filename}`,
+            });
+        },
+    };
+    const first = client(fetches);
+    const second = client({ ...fetches, localStorage: first.localStorage });
+    const prepareTab = (tab, model) => {
+        tab.document.createElement = () => ({
+            click() { downloads.push([this.href, this.download]); },
+        });
+        tab.document.body = { appendChild() {}, removeChild() {} };
+        const modelUrl = `/models/${model}`;
+        tab.localStorage.setItem('lastModelUrl', modelUrl);
+        vm.runInContext(`loadedModelUrl = ${JSON.stringify(modelUrl)};`, tab);
+        tab.showFormatSelectModal = (filename, choices) => {
+            assert.equal(filename, model);
+            assert.deepEqual(choices, formats);
+            tab.confirm = () => tab.convertAndDownload(filename, choices[0].id);
+        };
+    };
+    prepareTab(first, 'selected.obj');
+    await first.downloadModel();
+    prepareTab(second, 'other.obj');
+    await second.downloadModel();
+    vm.runInContext('loadedModelUrl = "/models/later.obj"; modelLoadSequence++;', first);
+    await second.confirm();
+    await first.confirm();
+    assert.deepEqual(downloads, [
+        ['/download_converted/other_stl.stl', 'other_stl.stl'],
+        ['/download_converted/selected_stl.stl', 'selected_stl.stl'],
+    ]);
+});
+
+test('restores the tab model before shared storage and falls back to its original OBJ', async () => {
+    const first = client({ fetch: async () => response(503) });
+    const second = client({ localStorage: first.localStorage });
+    first.sessionStorage.setItem('lastModelUrl', '/models/_first.obj');
+    second.localStorage.setItem('lastModelUrl', '/models/second.obj');
+    const reloaded = client({
+        sessionStorage: first.sessionStorage,
+        localStorage: first.localStorage,
+        fetch: async () => response(503),
+    });
+    reloaded.loadModelWithRetry = url => assert.equal(url, '/models/_first.obj');
+    reloaded.checkForPreviousGeneration();
+    vm.runInContext('loadedModelUrl = "/models/_first.obj";', reloaded);
+    await reloaded.downloadModel();
+    assert.equal(reloaded.window.location.href, '/download_model/_first.obj');
+});
+
+test('rejects conversion URLs outside the exact route for the requested model and format', async () => {
+    for (const url of ['//example.invalid/file.stl', '/download_converted/other_stl.stl',
+        '/download_converted/selected_stl.stl?file=other']) {
+        const sandbox = client({
+            async structoPost() {
+                return response(200, { success: true, filename: 'selected_stl.stl', url });
+            },
+        });
+        let clicked = false;
+        sandbox.document.createElement = () => ({ click() { clicked = true; } });
+        sandbox.document.body = { appendChild() {}, removeChild() {} };
+        await sandbox.convertAndDownload('selected.obj', 'stl');
+        assert.equal(clicked, false);
+        assert.match(sandbox.document.getElementById('format-download-status').textContent, /Не удалось/);
+    }
 });
 
 const THREE = require('../static/vendor/three.min.js');

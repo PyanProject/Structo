@@ -295,7 +295,10 @@ class CRMTests(unittest.TestCase):
                      "/admin/users", self.user_path, "/admin/jobs", f"/admin/jobs/{job_id}"):
             with self.subTest(path=path):
                 self.assertEqual(self.member.get(path).status_code, 403)
-                self.assertEqual(anonymous.get(path).status_code, 401)
+                response = anonymous.get(path)
+                self.assertEqual(response.status_code, 302)
+                self.assertTrue(response.location.startswith("/login?next="))
+                self.assertEqual(anonymous.get(response.location).status_code, 200)
         self.assertEqual(anonymous.get("/generate").status_code, 200)
         for path, data in (
             (f"{self.user_path}/tariff", {"tariff": "pro"}),

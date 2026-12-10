@@ -12,6 +12,7 @@ from time import perf_counter
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 from alembic import command
@@ -200,7 +201,14 @@ class GenerationQueueTests(unittest.TestCase):
             self.assertEqual(self.owner.get(f"/models/{artifact_name}").status_code, 404)
             self.assertEqual(list(self.app.config["ARTIFACT_ROOT"].rglob("*.obj")), [])
             self.assertEqual(other.get(detail_url).status_code, 403)
-            self.assertEqual(anonymous.get(detail_url).status_code, 401)
+            sign_in = anonymous.get(detail_url)
+            self.assertEqual(sign_in.status_code, 302)
+            location = urlsplit(sign_in.headers["Location"])
+            self.assertEqual((location.scheme, location.netloc, location.path), ("", "", "/login"))
+            self.assertEqual(parse_qs(location.query), {"next": [detail_url]})
+            sign_in_page = anonymous.get(sign_in.headers["Location"])
+            self.assertEqual(sign_in_page.status_code, 200)
+            self.assertIn(f'data-next="{detail_url}"'.encode(), sign_in_page.data)
             self.assertEqual(other.post(retry_url, data={
                 "csrf_token": other.get_cookie("structo_csrf").value,
             }).status_code, 403)
@@ -405,6 +413,48 @@ class GenerationQueueTests(unittest.TestCase):
         self.assertEqual(self.user_post(other, f"/api/convert/{name}", {"format": "stl"}).status_code, 404)
         self.assertEqual(self.user_post(self.owner, f"/api/convert/{name}", {"format": "stl"}).status_code, 200)
 
+    def test_history_groups_formats_by_generation_and_keeps_unlinked_files(self):
+        first = self.submit()
+        self.assertEqual(self.complete(self.worker_post("claim").json).status_code, 204)
+        second = self.submit()
+        self.assertEqual(self.complete(self.worker_post("claim").json).status_code, 204)
+        pending = self.submit()
+        first_name = filename(UUID(first["job_id"]))
+        pending_name = filename(UUID(pending["job_id"]))
+        with self.app.app_context():
+            directory = self.module.user_artifact_directory(User.query.filter_by(username="demo-owner").one())
+            expected_date = db.session.get(GenerationJob, UUID(first["job_id"])).finished_at.isoformat()
+
+        for fmt in ("obj", "stl", "stl"):
+            result = self.user_post(self.owner, f"/api/convert/{first_name}", {"format": fmt})
+            self.assertEqual(result.status_code, 200)
+            with self.owner.get(result.json["url"]) as response:
+                self.assertEqual(response.status_code, 200)
+
+        (directory / pending_name).write_bytes(OBJ)
+        (directory / "_legacy.obj").write_bytes(OBJ)
+        (directory / "converted" / "unknown_obj.obj").write_bytes(OBJ)
+        reserved = "job-6d3b2200-6600-4000-8000-000000000001.obj"
+        (directory / reserved).write_bytes(OBJ)
+        self.assertEqual(self.owner.get(f"/models/{reserved}").status_code, 404)
+        self.assertEqual(self.owner.get(f"/download_model/{pending_name}").status_code, 404)
+
+        history = {model["id"]: model for model in self.owner.get("/user_models").json["models"]}
+        self.assertEqual(set(history), {first["job_id"], second["job_id"], "obj:_legacy.obj",
+                                        "converted:unknown_obj.obj"})
+        first_card = history[first["job_id"]]
+        self.assertEqual(first_card["prompt"], history[second["job_id"]]["prompt"])
+        self.assertEqual(first_card["created_at"], expected_date)
+        self.assertEqual([entry["extension"] for entry in first_card["formats"]], [".obj", ".stl"])
+        self.assertEqual(history[second["job_id"]]["formats"], [])
+        for path in (history["obj:_legacy.obj"]["view_url"], history["obj:_legacy.obj"]["model_url"],
+                     history["converted:unknown_obj.obj"]["download_url"]):
+            with self.owner.get(path) as response:
+                self.assertEqual(response.status_code, 200)
+        other = self.sign_in("demo-other")
+        self.assertEqual(other.get("/user_models").json["models"], [])
+        self.assertEqual(other.get(first_card["model_url"]).status_code, 404)
+
     def test_worker_failure_requeues_and_eventually_fails(self):
         job = self.submit()
         for attempt in range(1, MAX_ATTEMPTS + 1):
@@ -575,6 +625,16 @@ class GenerationQueueTests(unittest.TestCase):
             with page.expect_navigation():
                 page.locator("#login-button").click()
 
+            account_menu = page.locator("#account-link")
+            account_menu.hover()
+            account_menu.click()
+            expect(account_menu).to_have_attribute("aria-expanded", "true")
+            page.locator("#profile-button").hover()
+            expect(account_menu).to_have_attribute("aria-expanded", "true")
+            page.keyboard.press("Escape")
+            expect(account_menu).to_have_attribute("aria-expanded", "false")
+            expect(account_menu).to_be_focused()
+
             page.locator("#search-input").fill("synthetic blue cube")
             with page.expect_response(lambda response: response.url == origin + "/generate_model") as submitted:
                 page.locator("#generate-button").click()
@@ -596,11 +656,59 @@ class GenerationQueueTests(unittest.TestCase):
             expect(progress).to_be_hidden()
             expect(page.locator("#download-button")).to_be_visible(timeout=15000)
             result = self.owner.get(job["status_url"]).json
+            with page.expect_response(lambda response: response.url.startswith(origin + result["model_url"] + "?t=")):
+                page.locator("#refresh-button").click()
+            expect(page.locator("#model-load-status")).to_have_text("Модель загружена.")
             with self.owner.get(result["download_url"]) as response:
                 self.assertEqual(response.data, OBJ)
                 self.assertIn("attachment", response.headers["Content-Disposition"])
             page.locator("#download-button").click()
+            expect(page.locator('#formats-container input[value="obj"]')).to_be_focused()
+            page.keyboard.press("ArrowDown")
+            expect(page.locator('#formats-container input[value="stl"]')).to_be_checked()
             with page.expect_download() as downloaded:
-                page.locator('.format-card[data-format="stl"]').click()
-            self.assertTrue(downloaded.value.suggested_filename.endswith(".stl"))
+                page.locator('#format-select-form button[type="submit"]').click()
+            self.assertEqual(downloaded.value.suggested_filename, result["filename"][:-4] + "_stl.stl")
+
+            full_view = context.new_page()
+            full_view.set_viewport_size({"width": 420, "height": 800})
+            page_errors = []
+            full_view.on("pageerror", lambda error: page_errors.append(error))
+            full_view.goto(origin + "/view_model?filename=" + result["filename"])
+            status = full_view.locator("#model-load-status")
+            expect(status).to_have_text("Модель загружена.")
+            instructions = full_view.locator(".viewer-controls p")
+            for instruction in ("вращает", "масштаб", "перемещает"):
+                expect(instructions).to_contain_text(instruction)
+            # Inspect the camera that actually draws the model and move it out of frame.
+            full_view.evaluate("""() => new Promise(resolve => {
+                const render = renderer.render;
+                renderer.render = function (scene, camera) {
+                    renderer.render = render;
+                    render.call(this, scene, camera);
+                    const mesh = scene.getObjectByProperty('type', 'Mesh');
+                    const { min, max } = new THREE.Box3().setFromObject(mesh);
+                    window.modelFrameFits = () => {
+                        camera.updateMatrixWorld();
+                        const corners = [min.x, max.x].flatMap(x =>
+                            [min.y, max.y].flatMap(y =>
+                                [min.z, max.z].map(z => new THREE.Vector3(x, y, z))));
+                        return camera.aspect === renderer.domElement.width / renderer.domElement.height
+                            && corners.every(corner => corner.project(camera).toArray()
+                                .every(value => Math.abs(value) <= 1));
+                    };
+                    camera.position.x += 100;
+                    resolve();
+                };
+            })""")
+            self.assertFalse(full_view.evaluate("window.modelFrameFits()"))
+            full_view.locator("#reset-camera").click()
+            self.assertTrue(full_view.evaluate("window.modelFrameFits()"))
+            with full_view.expect_response(
+                lambda response: response.url.startswith(origin + result["model_url"] + "?t=")
+            ) as refreshed:
+                full_view.locator("#refresh-button").click()
+            self.assertEqual(refreshed.value.status, 200)
+            expect(status).to_have_text("Модель загружена.")
+            self.assertEqual(page_errors, [])
             browser.close()

@@ -1,0 +1,12 @@
+{% if g.user %}
+<div class="account-menu">
+    <button class="btn-link" id="account-link" type="button" aria-expanded="false" aria-controls="user-menu"
+            data-authenticated="true">{{ 'My account' if lang == 'en' else 'Мой кабинет' }}</button>
+    <div id="user-menu" hidden>
+        <a id="profile-button" class="user-action" href="{{ url_for('account') }}">{{ 'Profile' if lang == 'en' else 'Личный кабинет' }}</a>
+        <button id="logout-button" class="user-action" type="button">{{ 'Sign out' if lang == 'en' else 'Выйти' }}</button>
+    </div>
+</div>
+{% else %}
+<button class="btn-link" id="account-link" type="button" data-action="open-login">{{ 'Account' if lang == 'en' else 'Аккаунт' }}</button>
+{% endif %}

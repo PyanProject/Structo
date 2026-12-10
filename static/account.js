@@ -74,6 +74,7 @@ const accountTranslations = {
 // Функция для установки языка на странице личного кабинета
 function setAccountLanguage(lang) {
     accountLang = lang;
+    document.documentElement.lang = lang;
     const t = accountTranslations[lang] || accountTranslations.ru;
     // Заголовок
     const title = document.querySelector('.account-title');
@@ -134,7 +135,7 @@ function setAccountLanguage(lang) {
 }
 
 // Для этого определяем глобальную переменную accountLang
-let accountLang = 'ru';
+let accountLang = document.documentElement.lang || 'ru';
 
 // Функция для смены языка (например, по кнопке)
 function changeAccountLanguage(lang) {
@@ -182,7 +183,7 @@ function checkAuthStatus() {
         .then(data => {
             if (!data.authenticated) {
                 // Если пользователь не авторизован, перенаправляем на главную страницу
-                window.location.href = '/';
+                window.location.href = '/login?next=%2Faccount';
             }
         })
         .catch(error => {
@@ -286,85 +287,133 @@ function loadUserProfile() {
         });
 }
 
-// Загрузка моделей пользователя
-function loadUserModels() {
-    fetch('/user_models')
-        .then(response => response.json())
-        .then(data => {
-            if (data.success) {
-                if (data.models && data.models.length > 0) {
-                    // Если у пользователя есть модели, скрываем блок "пусто" и отображаем сетку
-                    document.getElementById('models-empty').style.display = 'none';
-                    renderModelGrid(data.models);
-                } else {
-                    // Если моделей нет, показываем блок "пусто"
-                    document.getElementById('models-empty').style.display = 'block';
-                    document.getElementById('models-grid').style.display = 'none';
-                }
-            } else {
-                console.error('Ошибка при загрузке моделей:', data.message);
-            }
-        })
-        .catch(error => {
-            console.error('Ошибка при загрузке моделей:', error);
-        });
+// Keep one active preview so a long history does not allocate multiple WebGL contexts.
+let closeActivePreview;
+
+async function loadUserModels() {
+    const status = document.getElementById('models-status');
+    const t = accountTranslations[accountLang] || accountTranslations.ru;
+    status.textContent = t.loading;
+    try {
+        const response = await fetch('/user_models');
+        if (response.status === 401) {
+            window.location.assign('/login?next=%2Faccount');
+            return;
+        }
+        if (!response.ok) throw new Error();
+        const { models } = await response.json();
+        document.getElementById('models-empty').style.display = models.length ? 'none' : 'block';
+        renderModelGrid(models);
+        status.textContent = '';
+    } catch {
+        status.textContent = t.tryLater;
+    }
 }
 
-// Отрисовка сетки моделей
 function renderModelGrid(models) {
-    const modelsGrid = document.getElementById('models-grid');
-    modelsGrid.style.display = 'grid';
-    modelsGrid.replaceChildren();
-
-    models.forEach(model => {
-        const card = document.createElement('div');
+    closeActivePreview?.();
+    const grid = document.getElementById('models-grid');
+    const english = accountLang === 'en';
+    grid.replaceChildren();
+    for (const model of models) {
+        const card = document.createElement('article');
         card.className = 'model-card';
         card.innerHTML = `
-            <div class="model-thumbnail"></div>
+            <div class="model-thumbnail" hidden></div>
             <div class="model-info">
-                <div class="model-name"></div>
-                <div class="model-date"></div>
-                <div class="model-actions">
-                    <button class="model-btn view-btn">Просмотр</button>
-                    <button class="model-btn download-model-btn">Скачать</button>
-                </div>
+                <h3 class="model-name"></h3>
+                <time class="model-date"></time>
+                <p class="preview-status" role="status"></p>
+                <div class="model-actions"></div>
             </div>
         `;
-        card.querySelector('.model-name').textContent = model.prompt || 'Без названия';
-        card.querySelector('.model-date').textContent = model.created_at ? formatDate(model.created_at) : '';
-        const view = card.querySelector('.view-btn');
-        view.hidden = model.converted;
-        view.addEventListener('click', () => viewModel(model.filename));
-        card.querySelector('.download-model-btn').addEventListener('click', () => {
-            downloadModel(model.filename, model.converted);
-        });
-        modelsGrid.appendChild(card);
-    });
+        card.querySelector('.model-name').textContent = model.prompt || model.filename;
+        const time = card.querySelector('time');
+        time.dateTime = model.created_at;
+        time.textContent = new Date(model.created_at).toLocaleString(english ? 'en' : 'ru-RU');
+        const actions = card.querySelector('.model-actions');
+        const status = card.querySelector('.preview-status');
+        const addLink = (label, href) => {
+            const link = document.createElement('a');
+            link.className = 'user-action';
+            link.textContent = label;
+            link.href = href;
+            actions.append(link);
+        };
+
+        if (model.model_url) {
+            const preview = document.createElement('button');
+            preview.type = 'button';
+            preview.className = 'user-action';
+            preview.textContent = english ? 'Preview' : 'Предпросмотр';
+            preview.setAttribute('aria-expanded', 'false');
+            preview.addEventListener('click', () => toggleModelPreview(card, model, preview));
+            const formats = document.createElement('button');
+            formats.type = 'button';
+            formats.className = 'user-action';
+            formats.textContent = english ? 'Formats' : 'Форматы';
+            formats.addEventListener('click', () => chooseModelFormat(model.filename, model.prompt));
+            actions.append(preview);
+            addLink(english ? 'Full view' : 'Полный просмотр', model.view_url);
+            addLink(english ? 'Download OBJ' : 'Скачать OBJ', model.download_url);
+            actions.append(formats);
+        } else if (model.converted) {
+            status.textContent = english ? 'Conversion without an identified source' : 'Конвертация без установленного исходника';
+            addLink((english ? 'Download ' : 'Скачать ') + model.filename.split('.').pop().toUpperCase(), model.download_url);
+        } else {
+            status.textContent = english ? 'Source OBJ unavailable' : 'Исходный OBJ недоступен';
+        }
+        for (const format of model.formats) {
+            addLink((english ? 'Download ' : 'Скачать ') + format.extension, format.download_url);
+        }
+        grid.append(card);
+    }
 }
 
-// Форматирование даты
-function formatDate(dateString) {
-    if (!dateString) return 'Неизвестная дата';
-    
-    const date = new Date(dateString);
-    return date.toLocaleDateString('ru-RU', {
-        day: '2-digit', 
-        month: '2-digit', 
-        year: 'numeric',
-        hour: '2-digit',
-        minute: '2-digit'
-    });
-}
+async function toggleModelPreview(card, model, button) {
+    const container = card.querySelector('.model-thumbnail');
+    if (!container.hidden) {
+        closeActivePreview?.();
+        return;
+    }
+    closeActivePreview?.();
 
-// Просмотр модели
-function viewModel(filename) {
-    window.location.href = `/view_model?filename=${encodeURIComponent(filename)}`;
-}
-
-// Скачивание модели
-function downloadModel(filename, converted) {
-    const route = converted ? '/download_converted/' : '/download_model/';
-    window.location.href = route + encodeURIComponent(filename);
+    const controller = new AbortController();
+    const english = accountLang === 'en';
+    const status = card.querySelector('.preview-status');
+    let viewer;
+    closeActivePreview = () => {
+        controller.abort();
+        viewer?.dispose();
+        container.hidden = true;
+        button.setAttribute('aria-expanded', 'false');
+        status.textContent = '';
+        closeActivePreview = null;
+    };
+    container.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    status.textContent = english ? 'Loading preview…' : 'Загрузка предпросмотра…';
+    try {
+        const object = await fetchModelObject(model.model_url, controller.signal);
+        if (controller.signal.aborted) {
+            disposeModel(object);
+            return;
+        }
+        if (object) {
+            try {
+                viewer = createModelViewer(container);
+                viewer.show(object);
+            } catch (error) {
+                disposeModel(object);
+                throw error;
+            }
+        }
+        status.textContent = object ? '' : (english ? 'Source OBJ unavailable' : 'Исходный OBJ недоступен');
+    } catch {
+        if (!controller.signal.aborted) {
+            status.textContent = english ? 'Could not load preview.' : 'Не удалось загрузить предпросмотр.';
+        }
+    }
 }
 
 // Добавление обработчиков событий для форм

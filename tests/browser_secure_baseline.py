@@ -91,6 +91,86 @@ class BrowserSecureBaselineTests(unittest.TestCase):
         self.page.locator('button[data-action="account-language-en"]').click()
         expect(self.page.locator(".account-title")).to_have_text("My Account")
 
+    def test_user_action_links_keep_text_contrast_in_interactive_states(self):
+        self.page.goto(self.origin + "/generate")
+        self.page.locator("#account-link").click()
+        self.page.locator("#login-username").fill("browser-demo")
+        self.page.locator("#login-password").fill(PASSWORD)
+        with self.page.expect_response(lambda response: response.url == self.origin + "/auth") as login:
+            self.page.locator("#login-button").click()
+        self.assertEqual(login.value.status, 200)
+        expect(self.page.locator("#account-link")).to_have_attribute("data-authenticated", "true")
+
+        cdp = self.page.context.new_cdp_session(self.page)
+        cdp.send("DOM.enable")
+        cdp.send("CSS.enable")
+        states = (
+            [], ["hover"], ["focus"], ["focus", "focus-visible"], ["active"],
+            ["hover", "focus", "focus-visible"], ["hover", "active"], ["focus", "focus-visible", "active"],
+        )
+        for scheme in ("dark", "light"):
+            self.page.emulate_media(color_scheme=scheme)
+            for path, selector in (("/generate", "#account-link"), ("/generate", "#profile-button"),
+                                   ("/account", ".model-actions a.user-action")):
+                self.page.goto(self.origin + path)
+                if selector == "#profile-button":
+                    self.page.locator("#account-link").click()
+                link = self.page.locator(selector)
+                expect(link).to_be_visible()
+                root = cdp.send("DOM.getDocument")["root"]["nodeId"]
+                node = cdp.send("DOM.querySelector", {"nodeId": root, "selector": selector})["nodeId"]
+                for state in states:
+                    cdp.send("CSS.forcePseudoState", {"nodeId": node, "forcedPseudoClasses": state})
+                    ratio = link.evaluate(r"""async element => {
+                        const style = getComputedStyle(element);
+                        // Flush the new style, then wait for the color transition to finish.
+                        void style.color;
+                        await Promise.all(element.getAnimations().map(animation => animation.finished));
+                        const luminance = color => {
+                            const [r, g, b] = color.match(/\d+(?:\.\d+)?/g).map(channel => {
+                                const value = Number(channel) / 255;
+                                return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+                            });
+                            return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        };
+                        if (style.backgroundImage !== 'none') return 0;
+                        const foreground = luminance(style.webkitTextFillColor);
+                        let backgroundStyle = style;
+                        for (let parent = element.parentElement;
+                             parent && backgroundStyle.backgroundColor === 'rgba(0, 0, 0, 0)';
+                             parent = parent.parentElement) {
+                            backgroundStyle = getComputedStyle(parent);
+                        }
+                        const background = luminance(backgroundStyle.backgroundColor);
+                        return (Math.max(foreground, background) + 0.05)
+                            / (Math.min(foreground, background) + 0.05);
+                    }""")
+                    with self.subTest(scheme=scheme, selector=selector, state=state):
+                        self.assertGreaterEqual(ratio, 4.5)
+
+    def test_invalid_legacy_obj_shows_an_error_in_preview_and_full_view(self):
+        with app.app_context():
+            user = User.query.filter_by(username="browser-demo").one()
+            source = user_artifact_directory(user) / "_invalid.obj"
+            source.write_bytes(b"v NaN 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+        self.addCleanup(source.unlink)
+        self.page.goto(self.origin + "/login?next=/account")
+        self.page.locator("#login-username").fill("browser-demo")
+        self.page.locator("#login-password").fill(PASSWORD)
+        self.page.locator("#login-button").click()
+        expect(self.page).to_have_url(self.origin + "/account")
+
+        card = self.page.locator(".model-card").filter(has_text="_invalid")
+        model_url = self.origin + "/models/_invalid.obj"
+        with self.page.expect_response(lambda response: response.url == model_url) as preview:
+            card.locator("button[aria-expanded]").click()
+        self.assertEqual(preview.value.status, 200)
+        expect(card.locator(".preview-status")).to_have_text("Не удалось загрузить предпросмотр.")
+        expect(card.locator("canvas")).to_have_count(0)
+
+        card.locator('a[href^="/view_model"]').click()
+        expect(self.page.locator("#model-load-status")).to_have_text("Не удалось загрузить модель.")
+
     def test_generator_requires_sign_in_and_stops_progress(self):
         self.page.goto(self.origin + "/generate")
         expect(self.page.locator("#generator-status")).to_contain_text("ещё не связывался")
