@@ -14,11 +14,18 @@
             <a href="{{ url_for('crm.users') }}">Users</a>
             <a href="{{ url_for('crm.jobs') }}">Generation jobs</a>
             <a href="{{ url_for('crm.errors') }}"{% if request.endpoint == 'crm.errors' %} aria-current="page"{% endif %}>Error journal</a>
+            <a href="{{ url_for('crm.audit_journal') }}"{% if request.endpoint == 'crm.audit_journal' %} aria-current="page"{% endif %}>Audit journal</a>
             <a href="{{ url_for('account') }}">Account</a>
         </nav>
     </header>
-    <main>
+    <main{% if refresh_url %} data-crm-refresh="{{ refresh_url }}" data-refresh-interval="{{ refresh_interval }}"{% endif %}>
+        {% if refresh_url %}
+            <p class="refresh-status">Auto-refresh every {{ refresh_interval }} seconds.
+                <span data-refresh-error role="status"></span>
+            </p>
+        {% endif %}
         {% block content %}{% endblock %}
     </main>
+    {% if refresh_url %}<script defer src="{{ url_for('static', filename='js/crm-refresh.js') }}"></script>{% endif %}
 </body>
 </html>

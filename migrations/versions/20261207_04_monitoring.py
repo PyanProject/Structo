@@ -36,6 +36,14 @@ def upgrade():
         "SELECT id, last_error, last_error_at FROM generation_job "
         "WHERE last_error IN ('worker_failed', 'lease_expired') AND last_error_at IS NOT NULL"
     )
+    op.execute(
+        "UPDATE generation_job AS job SET first_claim_pending = true "
+        "WHERE state = 'queued' AND attempts = 0 "
+        "AND lease_token IS NULL AND lease_expires_at IS NULL "
+        "AND last_error IS NULL AND last_error_at IS NULL "
+        "AND NOT EXISTS (SELECT 1 FROM audit_event AS event "
+        "WHERE event.action = 'crm_job_retried' AND lower(event.target_id) = CAST(job.id AS text))"
+    )
 
 
 def downgrade():

@@ -1,5 +1,5 @@
 {% extends 'crm/base.html' %}
-{% from 'crm/forms.html' import csrf, timestamp with context %}
+{% from 'crm/forms.html' import csrf, field_attributes, field_error, timestamp with context %}
 {% block title %}{{ user.username }}{% endblock %}
 {% block content %}
     <h1>{{ user.username }}</h1>
@@ -15,11 +15,14 @@
         <form method="post" action="{{ url_for('crm.assign_tariff', user_id=user.id) }}">
             {{ csrf() }}
             <label for="tariff">Customer tariff</label>
-            <select id="tariff" name="tariff" required>
+            {% set tariff_errors = errors if operation == 'tariff' else {} %}
+            <select id="tariff" name="tariff" required{{ field_attributes('tariff', 'tariff', tariff_errors) }}>
+                {% if tariff_errors %}<option selected disabled value="">Unavailable tariff{% if values.tariff %} ({{ values.tariff }}){% endif %}</option>{% endif %}
                 {% for tariff in tariffs %}
-                    <option value="{{ tariff.code }}"{% if tariff.id == user.subscription %} selected{% endif %}>{{ tariff.code }}</option>
+                    <option value="{{ tariff.code }}"{% if not tariff_errors and tariff.id == user.subscription %} selected{% endif %}>{{ tariff.code }}</option>
                 {% endfor %}
             </select>
+            {{ field_error('tariff', tariff_errors.get('tariff')) }}
             <button type="submit">Assign tariff</button>
         </form>
     </section>
@@ -29,7 +32,10 @@
         <form method="post" enctype="multipart/form-data" action="{{ url_for('crm.add_note', user_id=user.id) }}">
             {{ csrf() }}
             <label for="note">New note</label>
-            <textarea id="note" name="body" maxlength="2000" rows="3" required></textarea>
+            {% set note_errors = errors if operation == 'note' else {} %}
+            <textarea id="note" name="body" rows="3" required{{ field_attributes('note', 'body', note_errors) }}>
+{{ values.body if operation == 'note' else '' }}</textarea>
+            {{ field_error('note', note_errors.get('body')) }}
             <button type="submit">Add note</button>
         </form>
         {% for note in notes %}
@@ -47,9 +53,13 @@
         <form method="post" enctype="multipart/form-data" action="{{ url_for('crm.open_ticket', user_id=user.id) }}">
             {{ csrf() }}
             <label for="subject">Subject</label>
-            <input id="subject" name="subject" maxlength="150" required>
+            {% set ticket_errors = errors if operation == 'ticket' else {} %}
+            <input id="subject" name="subject" value="{{ values.subject if operation == 'ticket' else '' }}" required{{ field_attributes('subject', 'subject', ticket_errors) }}>
+            {{ field_error('subject', ticket_errors.get('subject')) }}
             <label for="description">Description</label>
-            <textarea id="description" name="body" maxlength="2000" rows="3" required></textarea>
+            <textarea id="description" name="body" rows="3" required{{ field_attributes('description', 'body', ticket_errors) }}>
+{{ values.body if operation == 'ticket' else '' }}</textarea>
+            {{ field_error('description', ticket_errors.get('body')) }}
             <button type="submit">Open ticket</button>
         </form>
         {% for ticket in tickets %}
@@ -59,11 +69,12 @@
                 <p class="multiline">{{ ticket.body }}</p>
                 <form method="post" action="{{ url_for('crm.change_ticket_status', user_id=user.id, ticket_id=ticket.id) }}">
                     {{ csrf() }}
-                    {% if ticket.status == 'open' %}
-                        <button name="status" value="closed" type="submit">Close ticket</button>
-                    {% else %}
-                        <button name="status" value="open" type="submit">Reopen ticket</button>
-                    {% endif %}
+                    {% set status_errors = errors if error_ticket_id == ticket.id else {} %}
+                    {% set status_id = 'ticket-status-' ~ ticket.id %}
+                    <button id="{{ status_id }}" name="status" type="submit" value="{{ 'closed' if ticket.status == 'open' else 'open' }}"{{ field_attributes(status_id, 'status', status_errors) }}>
+                        {{ 'Close ticket' if ticket.status == 'open' else 'Reopen ticket' }}
+                    </button>
+                    {{ field_error(status_id, status_errors.get('status')) }}
                 </form>
             </article>
         {% else %}

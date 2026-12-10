@@ -6,7 +6,7 @@ from datetime import timedelta
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
-from threading import Barrier
+from threading import Barrier, Thread
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -16,6 +16,7 @@ from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 from werkzeug.security import generate_password_hash
+from werkzeug.serving import make_server
 
 from generation_queue import MAX_ATTEMPTS, database_time
 from structo_db import (
@@ -67,6 +68,7 @@ class CRMTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         self.app = module.app
+        self.request_handler = module.LocalRequestHandler
         artifacts = TemporaryDirectory()
         self.addCleanup(artifacts.cleanup)
         self.app.config.update(TESTING=True, ARTIFACT_ROOT=Path(artifacts.name).resolve())
@@ -202,30 +204,150 @@ class CRMTests(unittest.TestCase):
         self.assertEqual(self.worker_post("claim").json["job_id"], job_id)
         assert_status("busy", "fresh")
 
-    def test_monitoring_migration_preserves_known_errors_without_inventing_legacy_timings(self):
+    def test_monitoring_migration_records_only_proven_first_claims_and_preserves_known_errors(self):
         config = Config(str(ROOT / "alembic.ini"))
         command.downgrade(config, "20261207_03")
-        known_error, unknown_history = uuid4(), uuid4()
+        never_claimed, known_error, retried, partial_history, measured = (uuid4() for _ in range(5))
         with self.app.app_context(), db.engine.begin() as connection:
             connection.execute(text(
                 "INSERT INTO generation_job (id, owner_id, prompt, last_error, last_error_at) VALUES "
+                "(:never_claimed, :owner, 'Synthetic', NULL, NULL), "
                 "(:known_error, :owner, 'Synthetic', 'worker_failed', now()), "
-                "(:unknown_history, :owner, 'Synthetic', NULL, NULL)"
-            ), {"known_error": known_error, "unknown_history": unknown_history, "owner": self.member_id})
+                "(:retried, :owner, 'Synthetic', NULL, NULL), "
+                "(:partial_history, :owner, 'Synthetic', NULL, now())"
+            ), {"never_claimed": never_claimed, "known_error": known_error, "retried": retried,
+                "partial_history": partial_history, "owner": self.member_id})
+            connection.execute(text(
+                "INSERT INTO audit_event (user_id, action, target_type, target_id) "
+                "VALUES (:actor, 'crm_job_retried', 'generation_job', :job)"
+            ), {"actor": self.admin_id, "job": str(retried)})
+        command.upgrade(config, "20261207_04")
+        # A measurement recorded before the next migration must survive the update to head.
+        with self.app.app_context(), db.engine.begin() as connection:
+            measured_at = connection.scalar(text(
+                "INSERT INTO generation_job (id, owner_id, prompt, state, attempts, lease_token, "
+                "created_at, first_claim_pending, first_started_at, finished_at) "
+                "VALUES (:id, :owner, 'Synthetic measured outcome', 'succeeded', 1, :lease, "
+                "now() - interval '2 minutes', false, now() - interval '1 minute', now()) RETURNING first_started_at"
+            ), {"id": measured, "owner": self.member_id, "lease": uuid4()})
         command.upgrade(config, "head")
+        # The four legacy rows share a creation time, so claim them in the queue's ID order.
+        started = None
+        for expected in sorted((never_claimed, known_error, retried, partial_history)):
+            claim = self.worker_post("claim").json
+            self.assertEqual(claim["job_id"], str(expected))
+            if expected == never_claimed:
+                with self.app.app_context():
+                    job = db.session.get(GenerationJob, never_claimed)
+                    started = job.first_started_at
+                    self.assertIsNotNone(started)
+                    self.assertGreaterEqual(started, job.created_at)
+                    self.assertFalse(job.first_claim_pending)
+            self.assertEqual(self.worker_post(f"jobs/{expected}/complete", claim["lease_token"],
+                                             data=OBJ, content_type="model/obj").status_code, 204)
         with self.app.app_context():
             entry = GenerationError.query.one()
             self.assertEqual((entry.job_id, entry.code, entry.occurred_at),
                              (known_error, "worker_failed", db.session.get(GenerationJob, known_error).last_error_at))
-            self.assertTrue(all(job.finished_at is None for job in GenerationJob.query.all()))
-        for _ in range(2):
-            claim = self.worker_post("claim").json
-            self.assertEqual(self.worker_post(f"jobs/{claim['job_id']}/complete", claim["lease_token"],
-                                             data=OBJ, content_type="model/obj").status_code, 204)
-        with self.app.app_context():
             for job in GenerationJob.query.all():
-                self.assertIsNone(job.first_started_at)
+                self.assertEqual(job.first_started_at, {never_claimed: started, measured: measured_at}.get(job.id))
                 self.assertIsNotNone(job.finished_at)
+        self.assertIn(b"Submission to first claim \xc2\xb7 2 measured", self.admin.get("/admin/dashboard").data)
+
+    def test_browser_refresh_keeps_filters_page_focus_and_recovers_after_failure(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        oldest = UUID(self.submit_job())
+        with self.app.app_context():
+            now = database_time()
+            db.session.get(GenerationJob, oldest).created_at = now - timedelta(minutes=2)
+            db.session.add_all(GenerationJob(owner_id=self.member_id, prompt="Synthetic queued job", created_at=now)
+                               for _ in range(31))
+            db.session.add(WorkerHeartbeat(id=1, last_seen_at=now))
+            db.session.commit()
+
+        server = make_server("127.0.0.1", 0, self.app, threaded=True,
+                             request_handler=self.request_handler)
+        self.addCleanup(server.server_close)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        session_cookie = self.admin.get_cookie(self.app.config["SESSION_COOKIE_NAME"])
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"))
+            try:
+                context = browser.new_context(service_workers="block")
+                context.route("**/*", lambda route: (
+                    route.continue_() if route.request.url.startswith(origin + "/") else route.abort()
+                ))
+                context.add_cookies([{"name": session_cookie.key, "value": session_cookie.value, "url": origin}])
+                page = context.new_page()
+                dashboard_url = origin + "/admin/dashboard"
+                jobs_url = origin + "/admin/jobs?status=queued&page=2"
+                detail_url = f"{origin}/admin/jobs/{oldest}"
+
+                def open_view(url):
+                    response = page.goto(url)
+                    self.assertEqual((response.status, response.url), (200, url))
+
+                # Check each open view in the foreground so Chromium's background
+                # timer policy does not compete with the polling deadline.
+                open_view(jobs_url)
+                pending_filter = page.locator("#status")
+                oldest_link = page.get_by_role("link", name=str(oldest))
+                expect(oldest_link).to_be_visible()
+                pending_filter.select_option("failed")
+                pending_filter.focus()
+                response = self.worker_post("claim")
+                self.assertEqual(response.status_code, 200)
+                claim = response.json
+                self.assertEqual(claim["job_id"], str(oldest))
+                expect(oldest_link).to_have_count(0, timeout=10_000)
+                expect(page).to_have_url(jobs_url)
+                expect(page.get_by_role("navigation", name="Pages")).to_contain_text("Page 2")
+                expect(pending_filter).to_have_value("failed")
+                expect(pending_filter).to_be_focused()
+
+                open_view(detail_url)
+                state = page.locator('[data-refresh-region="summary"] dt').filter(
+                    has_text="Status").locator("xpath=following-sibling::dd[1]")
+                expect(state).to_have_text("Running")
+                self.assertEqual(self.worker_post(f"jobs/{oldest}/fail", claim["lease_token"]).status_code, 204)
+                expect(state).to_have_text("Queued", timeout=10_000)
+
+                response = self.worker_post("claim")
+                self.assertEqual(response.status_code, 200)
+                claim = response.json
+                self.assertEqual(claim["job_id"], str(oldest))
+                open_view(dashboard_url)
+                heartbeat = page.locator('[data-refresh-region="heartbeat"]')
+                refresh_error = page.locator("[data-refresh-error]")
+                expect(heartbeat).to_contain_text("Recently seen")
+
+                def unavailable(route):
+                    route.fulfill(status=503, body="Synthetic refresh failure")
+
+                page.route(dashboard_url, unavailable)
+                with page.expect_response(
+                    lambda response: response.url == dashboard_url and response.request.resource_type == "fetch"
+                    and response.status == 503,
+                    timeout=10_000,
+                ):
+                    with self.app.app_context():
+                        db.session.get(WorkerHeartbeat, 1).last_seen_at = database_time() - timedelta(seconds=61)
+                        db.session.commit()
+                expect(refresh_error).to_contain_text("Showing the last loaded data", timeout=10_000)
+                expect(heartbeat).to_contain_text("Recently seen")
+
+                page.unroute(dashboard_url, unavailable)
+                expect(heartbeat).to_contain_text("Stale", timeout=10_000)
+                expect(refresh_error).to_be_empty()
+                self.assertEqual(self.worker_post(f"jobs/{oldest}/heartbeat", claim["lease_token"]).status_code, 204)
+                expect(heartbeat).to_contain_text("Recently seen", timeout=10_000)
+            finally:
+                browser.close()
 
     def test_error_journal_preserves_attempts_and_filters_persisted_and_elapsed_leases(self):
         journal = "/admin/errors"
@@ -292,7 +414,8 @@ class CRMTests(unittest.TestCase):
 
         anonymous = self.app.test_client()
         for path in ("/admin/", "/admin/dashboard", "/admin/errors", "/admin/errors?code=worker_failed",
-                     "/admin/users", self.user_path, "/admin/jobs", f"/admin/jobs/{job_id}"):
+                     "/admin/audit", "/admin/audit?action=crm_job_retried", "/admin/users", self.user_path,
+                     "/admin/jobs", "/admin/jobs?status=failed&page=2", f"/admin/jobs/{job_id}"):
             with self.subTest(path=path):
                 self.assertEqual(self.member.get(path).status_code, 403)
                 response = anonymous.get(path)
@@ -383,6 +506,77 @@ class CRMTests(unittest.TestCase):
                 ("crm_ticket_status_changed", "support_ticket", str(ticket_id),
                  {"customer_id": self.member_id, "previous_status": "closed", "status": "open"}),
             ])
+        journal = self.admin.get("/admin/audit").data
+        for action in (b"crm_tariff_assigned", b"crm_note_added", b"crm_ticket_opened", b"crm_ticket_status_changed"):
+            self.assertIn(b"<td>" + action + b"</td>", journal)
+        self.assertIn(b"previous_tariff_id", journal)
+        self.assertIn(b"previous_status", journal)
+        self.assertNotIn(b"Synthetic description", journal)
+
+    def test_audit_journal_filters_pages_and_only_exposes_safe_typed_details(self):
+        job_id = self.submit_job()
+        with self.app.app_context():
+            db.session.add_all(AuditEvent(
+                user_id=self.admin_id, action="crm_job_retried", target_type="generation_job", target_id=job_id,
+                details={"previous_attempts": 3, "last_error": "worker_failed", "token": "synthetic-token"},
+            ) for _ in range(30))
+            db.session.add(AuditEvent(
+                user_id=self.admin_id, action="crm_job_retried", target_type="generation_job", target_id=job_id,
+                details={"previous_attempts": ["synthetic-nested"], "last_error": "<script>synthetic</script>"},
+            ))
+            db.session.add(AuditEvent(action="legacy_action", details={"secret": "synthetic-legacy-secret"}))
+            db.session.commit()
+        filters = {"actor": self.admin_id, "action": "crm_job_retried", "target_type": "generation_job",
+                   "target_id": job_id, "period": "24h"}
+        first = self.admin.get("/admin/audit", query_string=filters)
+        second = self.admin.get("/admin/audit", query_string={**filters, "page": 2})
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        action_cell = b"<td>crm_job_retried</td>"
+        self.assertEqual(first.data.count(action_cell), 30)
+        self.assertEqual(second.data.count(action_cell), 1)
+        self.assertIn(f"page=2&amp;actor={self.admin_id}".encode(), first.data)
+        self.assertIn(b"demo-admin", first.data)
+        self.assertIn(b"<time datetime=", first.data)
+        self.assertIn(b"<dt>previous_attempts</dt><dd>3</dd>", first.data)
+        self.assertIn(b"<dt>last_error</dt><dd>worker_failed</dd>", first.data)
+        unfiltered = self.admin.get("/admin/audit").data
+        self.assertIn(b"<td>Unavailable</td>", unfiltered)
+        for value in (b"synthetic-token", b"synthetic-nested", b"synthetic-legacy-secret", b"synthetic</script>"):
+            self.assertNotIn(value, unfiltered + first.data + second.data)
+
+    def test_customer_form_errors_keep_context_and_unicode_round_trips(self):
+        notes = f"{self.user_path}/notes"
+        tickets = f"{self.user_path}/tickets"
+        subject = "<b>Crème\u00a0👩🏽‍💻</b>"
+        body = "👨‍👩‍👧‍👦\u00a0<em>Résumé</em>\nSecond line"
+        invalid = self.post_form(tickets, subject=subject, body=body + "\u202e")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn(b'id="description-error"', invalid.data)
+        self.assertIn(b"unsupported control or formatting characters", invalid.data)
+        self.assertIn(subject.replace("<", "&lt;").replace(">", "&gt;").encode(), invalid.data)
+        self.assertIn(b"&lt;em&gt;", invalid.data)
+        self.assertNotIn(b'id="subject-error"', invalid.data)
+        long_note = body + ("x" * 2000)
+        invalid_note = self.post_form(notes, body=long_note)
+        self.assertEqual(invalid_note.status_code, 400)
+        self.assertIn(b'id="note-error"', invalid_note.data)
+        self.assertIn(b"1 to 2000 characters", invalid_note.data)
+        self.assertIn(b"x" * 2000, invalid_note.data)
+        with self.app.app_context():
+            self.assertEqual(CustomerNote.query.count(), 0)
+            self.assertEqual(SupportTicket.query.count(), 0)
+            self.assertEqual(AuditEvent.query.count(), 0)
+        self.assertEqual(self.post_form(tickets, subject=subject, body=body.replace("\n", "\r\n")).status_code, 303)
+        self.assertEqual(self.post_form(notes, body=body).status_code, 303)
+        with self.app.app_context():
+            ticket = SupportTicket.query.one()
+            self.assertEqual((ticket.subject, ticket.body), (subject, body))
+            self.assertEqual(CustomerNote.query.one().body, body)
+            self.assertEqual(AuditEvent.query.count(), 2)
+        detail = self.admin.get(self.user_path).data
+        self.assertIn(b"&lt;em&gt;", detail)
+        self.assertNotIn(b"<em>R", detail)
 
     def test_worker_failures_and_concurrent_admin_retry(self):
         job_id = self.submit_job()
@@ -419,6 +613,10 @@ class CRMTests(unittest.TestCase):
             self.assertEqual((event.user_id, event.action, event.target_type, event.target_id),
                              (self.admin_id, "crm_job_retried", "generation_job", job_id))
             self.assertEqual(event.details, {"previous_attempts": MAX_ATTEMPTS, "last_error": "worker_failed"})
+        journal = self.admin.get("/admin/audit", query_string={"target_id": job_id}).data
+        self.assertIn(b"<td>crm_job_retried</td>", journal)
+        self.assertIn(b"<dt>last_error</dt><dd>worker_failed</dd>", journal)
+        self.assertIn(f"<dt>previous_attempts</dt><dd>{MAX_ATTEMPTS}</dd>".encode(), journal)
         claim = self.worker_post("claim").json
         self.assertEqual((claim["job_id"], claim["attempt"]), (job_id, 1))
         self.assertEqual(self.worker_post("claim").status_code, 204)

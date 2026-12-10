@@ -1,6 +1,7 @@
 """Administrator CRM routes. The application request guard authenticates the blueprint."""
 
 from datetime import timedelta
+from unicodedata import category
 from uuid import UUID
 
 from flask import Blueprint, abort, g, redirect, render_template, request, url_for
@@ -20,6 +21,15 @@ ERROR_DETAILS = {
 }
 ERROR_PERIODS = {"24h": timedelta(hours=24), "7d": timedelta(days=7)}
 JOB_STATES = ("queued", "running", "succeeded", "failed")
+REFRESH_INTERVAL = 5
+AUDIT_FIELDS = {
+    "crm_tariff_assigned": {"previous_tariff_id": int, "tariff_id": int},
+    "crm_note_added": {"customer_id": int},
+    "crm_ticket_opened": {"customer_id": int},
+    "crm_ticket_status_changed": {"customer_id": int, "previous_status": ("open", "closed"),
+                                  "status": ("open", "closed")},
+    "crm_job_retried": {"previous_attempts": int, "last_error": tuple(ERROR_DETAILS)},
+}
 
 
 def audit(action, target_type, target_id, **details):
@@ -28,15 +38,40 @@ def audit(action, target_type, target_id, **details):
     ))
 
 
-def form_text(field, label, limit, *, multiline=False):
-    value = request.form.get(field, "").strip()
+def form_text(field, label, limit, errors, *, multiline=False):
+    value = request.form.get(field, "")
     if multiline:
         value = value.replace("\r\n", "\n").replace("\r", "\n")
-    if not 1 <= len(value) <= limit or any(
-        not character.isprintable() and not (multiline and character in "\n\t") for character in value
-    ):
-        abort(400, description=f"Enter {label} using 1 to {limit} printable characters.")
+    for character in value:
+        # Space separators include NBSP. Joiners support emoji and ordinary script shaping.
+        if (character.isprintable() or category(character) == "Zs"
+                or character in "\u200c\u200d" or (multiline and character in "\n\t")):
+            continue
+        errors[field] = f"Enter {label} without unsupported control or formatting characters."
+        break
+    if field not in errors and (not value.strip() or len(value) > limit):
+        errors[field] = f"Enter {label} using 1 to {limit} characters."
     return value
+
+
+def customer_form_error(user_id, operation, errors, *, ticket_id=None):
+    if request.mimetype not in {"application/x-www-form-urlencoded", "multipart/form-data"}:
+        abort(400, description=next(iter(errors.values())))
+    return render_user(user_id, operation=operation, errors=errors, ticket_id=ticket_id), 400
+
+
+def visible_audit_details(event):
+    if not isinstance(event.details, dict):
+        return {}
+    visible = {}
+    for field, allowed in AUDIT_FIELDS.get(event.action, {}).items():
+        value = event.details.get(field)
+        if (allowed is int and type(value) is int and 0 <= value <= 2**31 - 1
+                or isinstance(allowed, tuple) and value in allowed):
+            visible[field] = value
+        elif field in event.details and value is None:
+            visible[field] = None
+    return visible
 
 
 def user_redirect(user_id):
@@ -48,11 +83,7 @@ def user_redirect(user_id):
 def dashboard():
     now = func.statement_timestamp()
     expired = queue.expired_lease(now)
-    state = case(
-        (expired & (GenerationJob.attempts >= queue.MAX_ATTEMPTS), "failed"),
-        (expired, "queued"),
-        else_=GenerationJob.state,
-    )
+    state = effective_job_state(now)
     finished_at = case(
         (expired & (GenerationJob.attempts >= queue.MAX_ATTEMPTS), GenerationJob.lease_expires_at),
         else_=GenerationJob.finished_at,
@@ -74,7 +105,43 @@ def dashboard():
     success_rate = 100 * metrics.succeeded / completed if completed else None
     recent = metrics.last_seen is not None and metrics.as_of - metrics.last_seen < queue.LEASE
     return render_template("crm/dashboard.html", metrics=metrics, success_rate=success_rate,
-                           recent=recent, stale_seconds=int(queue.LEASE.total_seconds()))
+                           recent=recent, stale_seconds=int(queue.LEASE.total_seconds()),
+                           refresh_url=request.full_path.removesuffix("?"), refresh_interval=REFRESH_INTERVAL)
+
+
+@crm.get("/audit")
+def audit_journal():
+    filters = {field: request.args.get(field, "").strip()
+               for field in ("actor", "action", "target_type", "target_id", "period")}
+    actor = filters["actor"]
+    if actor and (not actor.isascii() or not actor.isdecimal() or len(actor) > 10
+                  or not 1 <= int(actor) <= 2**31 - 1):
+        abort(400, description="Enter a valid author ID.")
+    if filters["period"] and filters["period"] not in ERROR_PERIODS:
+        abort(400, description="Select a valid time range.")
+
+    query = db.select(AuditEvent, User.username).outerjoin(User, User.id == AuditEvent.user_id)
+    if actor:
+        query = query.where(AuditEvent.user_id == int(actor))
+    for field, limit in (("action", 50), ("target_type", 30), ("target_id", 36)):
+        value = filters[field]
+        if value:
+            if len(value) > limit or not value.isprintable():
+                abort(400, description="Enter a valid action or object filter.")
+            query = query.where(getattr(AuditEvent, field) == value)
+    if filters["period"]:
+        query = query.where(AuditEvent.created_at >= func.statement_timestamp() - ERROR_PERIODS[filters["period"]])
+    page_number = request.args.get("page", 1, type=int)
+    if not 1 <= page_number <= 2**31 - 1:
+        abort(404)
+    per_page = 30
+    rows = db.session.execute(query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc())
+                              .offset((page_number - 1) * per_page).limit(per_page + 1)).all()
+    if not rows and page_number > 1:
+        abort(404)
+    entries = [(event, author, visible_audit_details(event)) for event, author in rows[:per_page]]
+    return render_template("crm/audit.html", entries=entries, filters=filters, actions=AUDIT_FIELDS,
+                           periods=ERROR_PERIODS, page=page_number, has_next=len(rows) > per_page)
 
 
 @crm.get("/errors")
@@ -126,23 +193,29 @@ def users():
 
 @crm.get("/users/<int:user_id>")
 def user_detail(user_id):
+    return render_user(user_id)
+
+
+def render_user(user_id, *, operation=None, errors=None, ticket_id=None):
     user = db.get_or_404(User, user_id)
     tariffs = db.session.scalars(db.select(Tariff).order_by(Tariff.id)).all()
     notes = db.session.scalars(db.select(CustomerNote).filter_by(customer_id=user_id)
                                .order_by(CustomerNote.id.desc())).all()
     tickets = db.session.scalars(db.select(SupportTicket).filter_by(customer_id=user_id)
                                  .order_by(SupportTicket.id.desc())).all()
-    return render_template("crm/user.html", user=user, tariffs=tariffs, notes=notes, tickets=tickets)
+    values = {field: request.form.get(field, "") for field in ("tariff", "subject", "body")} if errors else {}
+    return render_template("crm/user.html", user=user, tariffs=tariffs, notes=notes, tickets=tickets,
+                           operation=operation, errors=errors or {}, values=values, error_ticket_id=ticket_id)
 
 
 @crm.post("/users/<int:user_id>/tariff")
 def assign_tariff(user_id):
     code = request.form.get("tariff", "")
-    if not 1 <= len(code) <= 20 or not code.isprintable():
-        abort(400, description="Select an existing tariff.")
-    tariff = db.session.scalar(db.select(Tariff).filter_by(code=code))
+    tariff = None
+    if 1 <= len(code) <= 20 and code.isprintable():
+        tariff = db.session.scalar(db.select(Tariff).filter_by(code=code))
     if tariff is None:
-        abort(400, description="Select an existing tariff.")
+        return customer_form_error(user_id, "tariff", {"tariff": "Select an existing tariff."})
     user = db.get_or_404(User, user_id, with_for_update=True)
     subscription = user.current_subscription
     if subscription is None or subscription.tariff_id != tariff.id:
@@ -159,7 +232,11 @@ def assign_tariff(user_id):
 @crm.post("/users/<int:user_id>/notes")
 def add_note(user_id):
     db.get_or_404(User, user_id)
-    note = CustomerNote(customer_id=user_id, author_id=g.user.id, body=form_text("body", "a note", 2000, multiline=True))
+    errors = {}
+    body = form_text("body", "a note", 2000, errors, multiline=True)
+    if errors:
+        return customer_form_error(user_id, "note", errors)
+    note = CustomerNote(customer_id=user_id, author_id=g.user.id, body=body)
     db.session.add(note)
     db.session.flush()
     audit("crm_note_added", "customer_note", note.id, customer_id=user_id)
@@ -170,9 +247,12 @@ def add_note(user_id):
 @crm.post("/users/<int:user_id>/tickets")
 def open_ticket(user_id):
     db.get_or_404(User, user_id)
-    ticket = SupportTicket(customer_id=user_id, author_id=g.user.id,
-                           subject=form_text("subject", "a subject", 150),
-                           body=form_text("body", "a description", 2000, multiline=True))
+    errors = {}
+    subject = form_text("subject", "a subject", 150, errors)
+    body = form_text("body", "a description", 2000, errors, multiline=True)
+    if errors:
+        return customer_form_error(user_id, "ticket", errors)
+    ticket = SupportTicket(customer_id=user_id, author_id=g.user.id, subject=subject, body=body)
     db.session.add(ticket)
     db.session.flush()
     audit("crm_ticket_opened", "support_ticket", ticket.id, customer_id=user_id)
@@ -187,7 +267,8 @@ def change_ticket_status(user_id, ticket_id):
         abort(404)
     status = request.form.get("status")
     if status not in {"open", "closed"}:
-        abort(400, description="Select a valid ticket status.")
+        return customer_form_error(user_id, "status", {"status": "Select a valid ticket status."},
+                                   ticket_id=ticket_id)
     if status != ticket.status:
         audit("crm_ticket_status_changed", "support_ticket", ticket.id,
               customer_id=user_id, previous_status=ticket.status, status=status)
@@ -196,29 +277,52 @@ def change_ticket_status(user_id, ticket_id):
     return user_redirect(user_id)
 
 
-def job_status(job, now):
-    if job.state == "running" and job.lease_expires_at <= now:
-        return "failed" if job.attempts >= queue.MAX_ATTEMPTS else "queued"
-    return job.state
+def effective_job_state(now):
+    expired = queue.expired_lease(now)
+    return case(
+        (expired & (GenerationJob.attempts >= queue.MAX_ATTEMPTS), "failed"),
+        (expired, "queued"),
+        else_=GenerationJob.state,
+    )
 
 
 @crm.get("/jobs")
 def jobs():
-    page = db.paginate(db.select(GenerationJob).order_by(GenerationJob.created_at.desc(), GenerationJob.id.desc()),
-                       per_page=30)
     now = queue.database_time()
-    return render_template("crm/jobs.html", page=page, statuses={job.id: job_status(job, now) for job in page.items})
+    state = effective_job_state(now)
+    status = request.args.get("status", "")
+    if status and status not in JOB_STATES:
+        abort(400, description="Select a valid job status.")
+    page_number = request.args.get("page", 1, type=int)
+    if not 1 <= page_number <= 2**31 - 1:
+        abort(404)
+    query = db.select(GenerationJob.id, GenerationJob.owner_id, GenerationJob.created_at, state.label("status"))
+    if status:
+        query = query.where(state == status)
+    per_page = 30
+    rows = db.session.execute(query.order_by(GenerationJob.created_at.desc(), GenerationJob.id.desc())
+                              .offset((page_number - 1) * per_page).limit(per_page + 1)).all()
+    return render_template("crm/jobs.html", jobs=rows[:per_page], page=page_number, has_next=len(rows) > per_page,
+                           status=status, states=JOB_STATES, refresh_url=request.full_path.removesuffix("?"),
+                           refresh_interval=REFRESH_INTERVAL)
 
 
 @crm.get("/jobs/<uuid:job_id>")
 def job_detail(job_id):
+    return render_job(job_id, refresh=True)
+
+
+def render_job(job_id, *, refresh=False, retry_error=None):
     job = db.get_or_404(GenerationJob, job_id)
-    status = job_status(job, queue.database_time())
+    status = job.state
+    if status == "running" and job.lease_expires_at <= queue.database_time():
+        status = "failed" if job.attempts >= queue.MAX_ATTEMPTS else "queued"
     expired = job.state == "running" and status != "running"
     error = queue.LEASE_EXPIRED if expired else job.last_error
     error_at = job.lease_expires_at if expired else job.last_error_at
     return render_template("crm/job.html", job=job, status=status, error=ERROR_DETAILS.get(error), error_at=error_at,
-                           max_attempts=queue.MAX_ATTEMPTS)
+                           max_attempts=queue.MAX_ATTEMPTS, retry_error=retry_error,
+                           refresh_url=request.path if refresh else None, refresh_interval=REFRESH_INTERVAL)
 
 
 @crm.post("/jobs/<uuid:job_id>/retry")
@@ -226,7 +330,11 @@ def retry_job(job_id):
     queue.expire_leases(GenerationJob.id == job_id)
     job = db.get_or_404(GenerationJob, job_id, with_for_update=True)
     if job.state != "failed":
-        abort(409, description="Only failed jobs can be retried.")
+        message = "Only failed jobs can be retried."
+        if request.mimetype not in {"application/x-www-form-urlencoded", "multipart/form-data"}:
+            abort(409, description=message)
+        db.session.rollback()
+        return render_job(job_id, retry_error=message), 409
     audit("crm_job_retried", "generation_job", job.id, previous_attempts=job.attempts, last_error=job.last_error)
     job.state = "queued"
     job.attempts = 0

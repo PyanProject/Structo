@@ -48,3 +48,9 @@ button { color: white; background: #5038ab; border: 1px solid #5038ab; cursor: p
 }
 .journal-filters label { display: block; margin-bottom: .2rem; }
 .journal-filters input { width: min(100%, 24rem); }
+form[hidden] { display: none; }
+.field-error, [data-refresh-error] { color: #a32032; }
+.field-error, .refresh-status { margin: 0; }
+.refresh-status { font-size: .9rem; }
+[aria-invalid="true"] { border-color: #a32032; }
+.audit-details { display: grid; gap: .15rem .5rem; grid-template-columns: auto 1fr; margin: 0; padding: 0; border: 0; }

@@ -1,26 +1,41 @@
 {% extends 'crm/base.html' %}
-{% from 'crm/forms.html' import pagination, timestamp %}
+{% from 'crm/forms.html' import journal_pagination, timestamp %}
 {% block title %}Generation jobs{% endblock %}
 {% block content %}
-    <h1>Generation jobs</h1>
-    <div class="table-wrap">
+    <h1 tabindex="-1" data-refresh-fallback>Generation jobs</h1>
+    <form class="journal-filters" method="get" action="{{ url_for('crm.jobs') }}">
+        <div>
+            <label for="status">Status</label>
+            <select id="status" name="status">
+                <option value="">All statuses</option>
+                {% for state in states %}
+                    <option value="{{ state }}"{% if status == state %} selected{% endif %}>{{ state | capitalize }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <button type="submit">Apply filters</button>
+        {% if status %}<a href="{{ url_for('crm.jobs') }}">Clear filters</a>{% endif %}
+    </form>
+    <div class="table-wrap" data-refresh-region="jobs">
         <table>
             <thead>
                 <tr><th scope="col">Job ID</th><th scope="col">Owner</th><th scope="col">Status</th><th scope="col">Created</th></tr>
             </thead>
             <tbody>
-            {% for job in page.items %}
+            {% for job in jobs %}
                 <tr>
-                    <td><a href="{{ url_for('crm.job_detail', job_id=job.id) }}">{{ job.id }}</a></td>
-                    <td><a href="{{ url_for('crm.user_detail', user_id=job.owner_id) }}">User #{{ job.owner_id }}</a></td>
-                    <td>{{ statuses[job.id] | capitalize }}</td>
+                    <td><a data-refresh-focus="job-{{ job.id }}" href="{{ url_for('crm.job_detail', job_id=job.id) }}">{{ job.id }}</a></td>
+                    <td><a data-refresh-focus="owner-{{ job.id }}" href="{{ url_for('crm.user_detail', user_id=job.owner_id) }}">User #{{ job.owner_id }}</a></td>
+                    <td>{{ job.status | capitalize }}</td>
                     <td>{{ timestamp(job.created_at) }}</td>
                 </tr>
             {% else %}
-                <tr><td colspan="4">No generation jobs.</td></tr>
+                <tr><td colspan="4">{{ 'No generation jobs on this page.' if status or page > 1 else 'No generation jobs.' }}</td></tr>
             {% endfor %}
             </tbody>
         </table>
     </div>
-    {{ pagination(page, 'crm.jobs') }}
+    <div data-refresh-region="pages">
+        {{ journal_pagination('crm.jobs', page, has_next, {'status': status} if status else {}) }}
+    </div>
 {% endblock %}

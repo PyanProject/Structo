@@ -2,9 +2,10 @@
 {% from 'crm/forms.html' import timestamp %}
 {% block title %}Dashboard{% endblock %}
 {% block content %}
-    <h1>Dashboard</h1>
+    <h1 tabindex="-1" data-refresh-fallback>Dashboard</h1>
     <section aria-labelledby="job-metrics">
         <h2 id="job-metrics">Generation jobs</h2>
+        <div data-refresh-region="metrics">
         {% if not metrics.total %}<p>No generation jobs yet.</p>{% endif %}
         <dl class="metric-grid">
             <div><dt>Total jobs</dt><dd>{{ metrics.total }}</dd></div>
@@ -42,16 +43,19 @@
                 {% endif %}
             </div>
         </dl>
+        </div>
         <a href="{{ url_for('crm.jobs') }}">View generation jobs</a>
     </section>
     <section aria-labelledby="worker-status">
         <h2 id="worker-status">Worker heartbeat</h2>
+        <div data-refresh-region="heartbeat">
         {% if metrics.last_seen is not none %}
             <p><strong>{{ 'Recently seen' if recent else 'Stale' }}</strong> · Last contact {{ timestamp(metrics.last_seen) }}</p>
             <p>Contact becomes stale after {{ stale_seconds }} seconds.</p>
         {% else %}
             <p>No worker contact recorded.</p>
         {% endif %}
+        </div>
         <a href="{{ url_for('crm.errors') }}">View error journal</a>
     </section>
 {% endblock %}

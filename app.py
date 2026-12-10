@@ -74,7 +74,7 @@ CONVERTED_EXTENSIONS = {item["extension"] for item in ModelConverter.SUPPORTED_F
 PUBLIC_ASSETS = {
     "account.js", "scripts.js", "styles.css", "subscriptions.js", "subscriptions.css", "css/crm.css",
     "css/generator.css", "css/prompt_guide.css", "js/CustomOBJLoader.js", "js/GeneratedOBJLoader.js",
-    "js/prompt_guide.js", "js/structo.js", "js/model-download.js", "js/model-viewer.js",
+    "js/prompt_guide.js", "js/structo.js", "js/model-download.js", "js/model-viewer.js", "js/crm-refresh.js",
     "pictures/mfavicon.ico", "vendor/three.min.js", "vendor/OrbitControls.js", "vendor/OBJLoader.js",
     "pictures/model-preview.svg", "pictures/demo-preview.svg",
 }

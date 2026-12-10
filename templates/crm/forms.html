@@ -2,6 +2,24 @@
     <input type="hidden" name="csrf_token" value="{{ session['csrf_token'] }}">
 {% endmacro %}
 
+{% macro field_error(id, message) %}
+    {% if message %}<p class="field-error" id="{{ id }}-error">{{ message }}</p>{% endif %}
+{% endmacro %}
+
+{% macro field_attributes(id, field, errors) %}
+    {% if field in errors %} aria-invalid="true" aria-describedby="{{ id }}-error"{% if field == errors | first %} autofocus{% endif %}{% endif %}
+{% endmacro %}
+
+{% macro journal_pagination(endpoint, page, has_next, filters) %}
+    {% if page > 1 or has_next %}
+        <nav aria-label="Pages">
+            {% if page > 1 %}<a data-refresh-focus="previous-page" href="{{ url_for(endpoint, page=page-1, **filters) }}">Previous</a>{% endif %}
+            <span>Page {{ page }}</span>
+            {% if has_next %}<a data-refresh-focus="next-page" href="{{ url_for(endpoint, page=page+1, **filters) }}">Next</a>{% endif %}
+        </nav>
+    {% endif %}
+{% endmacro %}
+
 {% macro pagination(page, endpoint) %}
     {% if page.pages > 1 %}
     <nav aria-label="Pages">

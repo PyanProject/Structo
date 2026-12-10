@@ -1,0 +1,73 @@
+{% extends 'crm/base.html' %}
+{% from 'crm/forms.html' import journal_pagination, timestamp %}
+{% block title %}Audit journal{% endblock %}
+{% block content %}
+    <h1>Audit journal</h1>
+    <form class="journal-filters" method="get" action="{{ url_for('crm.audit_journal') }}">
+        <div>
+            <label for="actor">Author ID</label>
+            <input id="actor" name="actor" value="{{ filters.actor }}" inputmode="numeric" maxlength="10">
+        </div>
+        <div>
+            <label for="action">Action</label>
+            <input id="action" name="action" value="{{ filters.action }}" list="audit-actions" maxlength="50">
+            <datalist id="audit-actions">
+                {% for action in actions %}<option value="{{ action }}">{% endfor %}
+            </datalist>
+        </div>
+        <div>
+            <label for="target_type">Object type</label>
+            <input id="target_type" name="target_type" value="{{ filters.target_type }}" maxlength="30">
+        </div>
+        <div>
+            <label for="target_id">Object ID</label>
+            <input id="target_id" name="target_id" value="{{ filters.target_id }}" maxlength="36">
+        </div>
+        <div>
+            <label for="period">Time range</label>
+            <select id="period" name="period">
+                <option value="">All time</option>
+                {% for period in periods %}
+                    <option value="{{ period }}"{% if filters.period == period %} selected{% endif %}>Last {{ period }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <button type="submit">Apply filters</button>
+        {% if filters.values() | select | list %}<a href="{{ url_for('crm.audit_journal') }}">Clear filters</a>{% endif %}
+    </form>
+    {% if entries %}
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th scope="col">Time</th><th scope="col">Author</th><th scope="col">Action</th>
+                        <th scope="col">Object type</th><th scope="col">Object ID</th><th scope="col">Details</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for event, author, details in entries %}
+                    <tr>
+                        <td>{{ timestamp(event.created_at) }}</td>
+                        <td>{% if author %}{{ author }} (#{{ event.user_id }}){% else %}Unavailable{% endif %}</td>
+                        <td>{{ event.action }}</td>
+                        <td>{{ event.target_type or '—' }}</td>
+                        <td>{{ event.target_id or '—' }}</td>
+                        <td>
+                            {% if details %}
+                                <dl class="audit-details">
+                                    {% for field, value in details.items() %}
+                                        <dt>{{ field }}</dt><dd>{{ value if value is not none else '—' }}</dd>
+                                    {% endfor %}
+                                </dl>
+                            {% else %}—{% endif %}
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% else %}
+        <p>No audit events match these filters.</p>
+    {% endif %}
+    {{ journal_pagination('crm.audit_journal', page, has_next, filters) }}
+{% endblock %}
