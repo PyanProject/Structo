@@ -52,11 +52,13 @@ def init_local_db(statement_time=None):
         index_elements=[table.c.id],
     )
     with db.engine.begin() as connection:
-        # SQLite test stand-in for PostgreSQL's statement clock.
-        connection.connection.driver_connection.create_function(
-            "statement_timestamp", 0,
-            lambda: (statement_time or datetime.now(timezone.utc).replace(tzinfo=None)).isoformat(" ", "microseconds"),
-        )
+        # This HTTP fixture has no PostgreSQL server clock. Lease behavior is
+        # exercised separately by the queue tests on PostgreSQL.
+        def db_clock():
+            return (statement_time or datetime.now(timezone.utc).replace(tzinfo=None)).isoformat(" ", "microseconds")
+
+        for function in ("statement_timestamp", "clock_timestamp"):
+            connection.connection.driver_connection.create_function(function, 0, db_clock)
         connection.execute(statement)
 
 

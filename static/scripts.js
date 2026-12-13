@@ -1,15 +1,23 @@
 // Глобальные переменные
 let scene, camera, renderer, controls, loadedModel;
 let isModelLoaded = false;
-let generationInProgress = false;
+let submittingGeneration = false;
+let trackGenerations = false;
+let generationStateKnown = false;
+let activeGeneration = false;
+let currentGeneration = null;
+let generationTimer;
+let generationRequest;
+let generationFailures = 0;
+let generationChannel;
 let lastGeneratedPrompt = '';
 let loadedModelUrl = null;
 let refreshModelUrl = null;
 let modelLoadSequence = 0;
 let generatedModelRequest;
 const jobIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const statusPath = jobId => `/generation_progress/${jobId}`;
 let generatorStatus = 'checking';
+const activeGenerationStates = ['queued', 'running'];
 
 // Идеи для промптов
 globallang = "";
@@ -47,8 +55,7 @@ document.addEventListener('DOMContentLoaded', function() {
     setupEventListeners();
     
 
-    // Проверяем наличие предыдущей генерации
-    checkForPreviousGeneration();
+    startGenerationTracking();
     
     // Показываем случайную идею для промпта
     showRandomIdea();
@@ -161,8 +168,6 @@ function setupEventListeners() {
     // Обработчик кнопки генерации
     const generateButton = document.getElementById('generate-button');
     const promptInput = document.getElementById('search-input');
-    const savedJob = document.getElementById('saved-generation-job');
-    savedJob?.addEventListener('change', updateGenerationLink);
     document.getElementById('refresh-button')?.addEventListener('click', () => {
         if (refreshModelUrl) loadModelWithRetry(`${refreshModelUrl}?t=${Date.now()}`);
     });
@@ -191,6 +196,7 @@ function setupEventListeners() {
     const ideaText = document.getElementById('idea-text');
     if (ideaText) {
         ideaText.addEventListener('click', async function() {
+            if (generateButton.disabled) return;
             const ideaText = promptIdeas[Math.floor(Math.random() * promptIdeas.length)];
             promptInput.value = ideaText;
             await generateModel(ideaText);
@@ -221,101 +227,35 @@ async function pollGeneratorStatus() {
 
 function renderGeneratorStatus() {
     const messages = {
-        checking: ['Проверяем состояние GPU-воркера…', 'Checking GPU worker status…'],
-        available: ['GPU-воркер готов к работе.', 'GPU worker is available.'],
-        busy: ['GPU-воркер занят. Новые задачи добавляются в очередь.', 'GPU worker is busy. New jobs will be queued.'],
-        missing: ['GPU-воркер ещё не связывался с сервером. Задачи можно поставить в очередь.',
-            'The GPU worker has not contacted the server yet. You can still queue jobs.'],
-        stale: ['GPU-воркер давно не связывался с сервером. Задачи можно поставить в очередь.',
-            'The GPU worker has stopped checking in. You can still queue jobs.'],
-        unknown: ['Не удалось проверить состояние GPU-воркера.', 'Could not check GPU worker status.']
+        checking: ['Проверяем доступность генератора…', 'Checking generator availability…'],
+        available: ['Генератор готов к работе.', 'Generator ready.'],
+        busy: ['Генератор занят. Новые задачи добавятся в очередь.', 'Generator busy. New jobs will be queued.'],
+        missing: ['Генератор пока недоступен. Задачи можно добавить в очередь.', 'Generator offline. You can still queue jobs.'],
+        stale: ['Генератор временно недоступен. Задачи можно добавить в очередь.', 'Generator temporarily offline. You can still queue jobs.'],
+        unknown: ['Не удалось проверить доступность генератора.', 'Could not check generator availability.']
     };
     const element = document.getElementById('generator-status');
+    element.dataset.state = generatorStatus;
     const message = messages[generatorStatus][globallang === 'en' ? 1 : 0];
     if (element.textContent !== message) element.textContent = message;
 }
 
-function pendingGenerationId() {
-    const savedStatus = sessionStorage.getItem('generationStatusUrl');
-    const jobId = savedStatus?.split('/').pop();
-    return jobIdPattern.test(jobId) && savedStatus === statusPath(jobId) ? jobId : null;
+function generationMessage(ru, en) {
+    return globallang === 'en' ? en : ru;
 }
 
-function savedGenerationIds() {
-    const stored = sessionStorage.getItem('savedGenerationIds') || '';
-    return new Set(stored.split(',').filter(id => jobIdPattern.test(id)));
+function paintGenerationProgress(message = '') {
+    document.getElementById('progress-text').textContent = message;
+    document.getElementById('progress-container').style.display = message ? 'block' : 'none';
 }
 
-function updateGenerationLink() {
-    const id = document.getElementById('saved-generation-job').value;
-    document.getElementById('resume-generation').href = jobIdPattern.test(id) ? `/generate?job=${id}` : '/generate';
+function updateGenerationControls() {
+    document.getElementById('generate-button').disabled =
+        submittingGeneration || activeGeneration || (trackGenerations && !generationStateKnown);
+    document.getElementById('search-input').disabled = submittingGeneration || activeGeneration;
 }
 
-function updateSavedGenerations(jobId, keep = true) {
-    const ids = savedGenerationIds();
-    if (jobId) {
-        if (keep) ids.add(jobId);
-        else ids.delete(jobId);
-        sessionStorage.setItem('savedGenerationIds', [...ids].join(','));
-    }
-    const selector = document.getElementById('saved-generation-job');
-    const selected = selector.value;
-    selector.replaceChildren(...[...ids].reverse().map(id => {
-        const option = document.createElement('option');
-        option.value = id;
-        option.textContent = id;
-        return option;
-    }));
-    if (ids.has(selected)) selector.value = selected;
-    document.getElementById('saved-generation-jobs').hidden = ids.size === 0;
-    updateGenerationLink();
-}
-
-function checkForPreviousGeneration() {
-    const selected = new URLSearchParams(window.location.search).get('job');
-    const current = pendingGenerationId();
-    const jobId = jobIdPattern.test(selected) ? selected : current;
-    updateSavedGenerations(current);
-    if (selected !== null) window.history.replaceState(null, '', '/generate');
-    if (jobId) {
-        generateModel('', jobId);
-        return;
-    }
-    const saved = sessionStorage.getItem('lastModelUrl') ?? localStorage.getItem('lastModelUrl');
-    const model = localModelUrl(saved);
-    if (model) loadModelWithRetry(model.pathname);
-}
-
-function pollDelay(ms, signal) {
-    return new Promise(resolve => {
-        const finish = () => {
-            clearTimeout(timer);
-            signal.removeEventListener('abort', finish);
-            resolve();
-        };
-        const timer = setTimeout(finish, ms);
-        signal.addEventListener('abort', finish, { once: true });
-    });
-}
-
-async function generateModel(prompt, jobId = null) {
-    if (generationInProgress) return;
-    const message = (ru, en) => globallang === 'en' ? en : ru;
-    if (!jobId && !prompt.trim()) {
-        showError(message('Введите описание модели.', 'Enter a model prompt.'));
-        return;
-    }
-
-    generationInProgress = true;
-    const button = document.getElementById('generate-button');
-    const progress = document.getElementById('progress-container');
-    const text = document.getElementById('progress-text');
-    const pause = document.getElementById('pause-generation');
-    const tracking = new AbortController();
-    pause.onclick = () => tracking.abort();
-    button.disabled = true;
-    updateSavedGenerations();
-    document.getElementById('error-message').style.display = 'none';
+function clearGenerationResult() {
     document.getElementById('download-button').style.display = 'none';
     setRefreshModel(null);
     setModelLoadStatus('');
@@ -323,83 +263,149 @@ async function generateModel(prompt, jobId = null) {
     modelLoadSequence++;
     generatedModelRequest?.abort();
     removeLoadedModel();
-    progress.style.display = 'block';
-    text.textContent = jobId
-        ? message('Проверка состояния задачи…', 'Checking job status…')
-        : message('Отправка запроса…', 'Submitting job…');
+}
 
+function renderCurrentGeneration({ active, job }) {
+    const previous = currentGeneration;
+    currentGeneration = job;
+    generationStateKnown = true;
+    activeGeneration = active;
+    updateGenerationControls();
+    if (previous?.job_id !== job?.job_id) clearGenerationResult();
+    if (active) {
+        if (previous?.job_id !== job.job_id || previous.status === 'failed') {
+            document.getElementById('error-message').style.display = 'none';
+        }
+        paintGenerationProgress(job.status === 'running'
+            ? generationMessage('Создание модели…', 'Generating model…')
+            : generationMessage('Ожидание в очереди…', 'Waiting in queue…'));
+        return;
+    }
+    paintGenerationProgress();
+    if (previous?.job_id === job?.job_id && previous?.status === job?.status) return;
+    if (job?.status === 'failed') {
+        showError(generationMessage('Не удалось создать модель.', 'Generation failed.'));
+    } else if (job?.status === 'succeeded') {
+        const model = localModelUrl(job.model_url);
+        if (model) {
+            lastGeneratedPrompt = job.prompt;
+            loadModelWithRetry(model.pathname);
+        } else {
+            showError(generationMessage('Не удалось открыть модель.', 'Could not open the model.'));
+        }
+    }
+}
+
+function validGenerationSnapshot(data) {
+    if (data?.job === null) return data.active === false;
+    const job = data?.job;
+    return jobIdPattern.test(job?.job_id) && typeof job.prompt === 'string'
+        && (data.active === true ? activeGenerationStates.includes(job.status)
+            : data.active === false && ['succeeded', 'failed'].includes(job.status));
+}
+
+function stopGenerationRead() {
+    clearTimeout(generationTimer);
+    generationRequest?.abort();
+    generationRequest = null;
+}
+
+async function refreshGeneration() {
+    stopGenerationRead();
+    if (!trackGenerations || submittingGeneration || document.hidden) return;
+    const request = new AbortController();
+    generationRequest = request;
     try {
-        if (!jobId) {
-            const response = await structoPost('/generate_model', { body: JSON.stringify({ prompt }) });
-            const job = await response.json();
-            if (!response.ok) throw new Error(job.message);
-            if (!jobIdPattern.test(job.job_id) || job.status_url !== statusPath(job.job_id)) throw new Error();
-            jobId = job.job_id;
+        const response = await fetch('/generation_current', {
+            signal: AbortSignal.any([request.signal, AbortSignal.timeout(5000)]),
+        });
+        if (generationRequest !== request) return;
+        if (response.status === 401) {
+            trackGenerations = false;
+            activeGeneration = false;
+            currentGeneration = null;
+            clearGenerationResult();
+            paintGenerationProgress();
+            showError(generationMessage('Войдите, чтобы проверить генерацию.', 'Sign in to check the generation.'));
+            updateGenerationControls();
+            return;
         }
-        sessionStorage.setItem('generationStatusUrl', statusPath(jobId));
-        updateSavedGenerations(jobId);
-        pause.hidden = false;
-
-        let failures = 0;
-        while (!tracking.signal.aborted) {
-            const signal = AbortSignal.any([tracking.signal, AbortSignal.timeout(5000)]);
-            const response = await fetch(statusPath(jobId), { signal }).catch(() => null);
-            const job = response?.ok ? await response.json().catch(() => null) : null;
-            if (tracking.signal.aborted) break;
-            if (!response || response.status >= 500 || [408, 429].includes(response.status)
-                || (response.ok && (job?.job_id !== jobId
-                    || !['queued', 'running', 'succeeded', 'failed'].includes(job.status)))) {
-                if (++failures === 5) {
-                    throw new Error(message(
-                        'Сервис состояния недоступен. Отслеживание можно возобновить из списка сохранённых задач.',
-                        'Job status is unavailable. Select the saved job to resume tracking.'
-                    ));
-                }
-                text.textContent = message('Повторная проверка состояния…', 'Reconnecting to job status…');
-                await pollDelay(1000 * 2 ** (failures - 1), tracking.signal);
-                continue;
-            }
-            if (response.status === 401) {
-                throw new Error(message('Войдите, чтобы продолжить просмотр задачи.', 'Sign in to resume tracking the job.'));
-            }
-            if (response.status === 404) {
-                updateSavedGenerations(jobId, false);
-                throw new Error(message('Задача не найдена.', 'Job not found.'));
-            }
-            if (!response.ok) throw new Error();
-            failures = 0;
-
-            if (job.status === 'succeeded') {
-                const model = localModelUrl(job.model_url);
-                if (!model) throw new Error();
-                updateSavedGenerations(jobId, false);
-                lastGeneratedPrompt = job.prompt;
-                sessionStorage.setItem('lastModelUrl', model.pathname);
-                localStorage.setItem('lastModelUrl', model.pathname);
-                loadModelWithRetry(model.pathname);
-                return;
-            }
-            if (job.status === 'failed') {
-                updateSavedGenerations(jobId, false);
-                throw new Error(message('Не удалось создать модель.', 'Generation failed.'));
-            }
-            text.textContent = job.status === 'running'
-                ? message('Создание модели…', 'Generating model…')
-                : message('Ожидание в очереди…', 'Waiting in queue…');
-            await pollDelay(2000, tracking.signal);
-        }
-        showError(message('Отслеживание приостановлено. Задача сохранена.', 'Tracking paused. The job is saved.'));
-    } catch (error) {
-        showError(error.message || message('Не удалось получить состояние задачи.', 'Could not retrieve job status.'));
+        if (!response.ok) throw new Error();
+        const data = await response.json();
+        if (generationRequest !== request) return;
+        if (!validGenerationSnapshot(data)) throw new Error();
+        generationFailures = 0;
+        renderCurrentGeneration(data);
+    } catch {
+        if (generationRequest !== request) return;
+        generationStateKnown = false;
+        generationFailures++;
+        updateGenerationControls();
+        paintGenerationProgress(generationMessage('Нет связи. Проверяем состояние повторно…', 'Connection interrupted. Checking again…'));
     } finally {
-        generationInProgress = false;
-        progress.style.display = 'none';
-        text.textContent = '';
-        button.disabled = false;
-        pause.hidden = true;
-        pause.onclick = null;
-        sessionStorage.removeItem('generationStatusUrl');
-        updateSavedGenerations();
+        if (generationRequest === request) {
+            generationRequest = null;
+            if (trackGenerations && !document.hidden) {
+                const delay = generationFailures ? 1000 * 2 ** Math.min(generationFailures - 1, 4)
+                    : activeGeneration ? 2000 : 15000;
+                generationTimer = setTimeout(refreshGeneration, delay);
+            }
+        }
+    }
+}
+
+function startGenerationTracking() {
+    trackGenerations = document.getElementById('account-link')?.dataset?.authenticated === 'true';
+    updateGenerationControls();
+    if (!trackGenerations) return;
+    if (typeof BroadcastChannel === 'function') {
+        generationChannel = new BroadcastChannel('structo-generation');
+        generationChannel.onmessage = refreshGeneration;
+    }
+    document.addEventListener('visibilitychange', refreshGeneration);
+    window.addEventListener('online', refreshGeneration);
+    window.addEventListener('focus', refreshGeneration);
+    paintGenerationProgress(generationMessage('Проверяем состояние задачи…', 'Checking generation status…'));
+    refreshGeneration();
+}
+
+async function generateModel(prompt) {
+    if (submittingGeneration || activeGeneration || (trackGenerations && !generationStateKnown)) return;
+    if (!prompt.trim()) {
+        showError(generationMessage('Введите описание модели.', 'Enter a model prompt.'));
+        return;
+    }
+    submittingGeneration = true;
+    stopGenerationRead();
+    updateGenerationControls();
+    downloadStatus('');
+    document.getElementById('error-message').style.display = 'none';
+    paintGenerationProgress(generationMessage('Отправляем запрос…', 'Submitting the request…'));
+    try {
+        const idempotencyKey = crypto.randomUUID();
+        const send = () => structoPost('/generate_model', {
+            body: JSON.stringify({ prompt }), idempotencyKey, signal: AbortSignal.timeout(15000),
+        });
+        const response = await send().catch(() => null) ?? await send();
+        const job = await response.json();
+        if (response.status === 409 && job.code === 'active_job_exists'
+            && validGenerationSnapshot({ active: true, job: job.job })) {
+            renderCurrentGeneration({ active: true, job: job.job });
+            showError(generationMessage(job.message, 'You already have an active generation. Wait for it to finish.'));
+        } else if (!response.ok) {
+            throw new Error(job.message);
+        } else if (validGenerationSnapshot({ active: true, job: { ...job, prompt } })) {
+            renderCurrentGeneration({ active: true, job: { ...job, prompt } });
+        }
+        generationChannel?.postMessage('refresh');
+    } catch (error) {
+        showError(error.message || generationMessage('Не удалось отправить запрос.', 'Could not submit the request.'));
+        if (trackGenerations) generationStateKnown = false;
+    } finally {
+        submittingGeneration = false;
+        updateGenerationControls();
+        if (trackGenerations) refreshGeneration();
+        else paintGenerationProgress();
     }
 }
 
@@ -505,9 +511,8 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 loadedModel = object;
                 isModelLoaded = true;
                 loadedModelUrl = url.pathname;
-                sessionStorage.setItem('lastModelUrl', loadedModelUrl);
                 setRefreshModel(loadedModelUrl);
-                setModelLoadStatus(globallang === 'en' ? 'Model loaded.' : 'Модель загружена.');
+                setModelLoadStatus(globallang === 'en' ? 'Model ready.' : 'Модель готова.');
                 
                 // Сбрасываем камеру
                 resetCamera();
@@ -722,7 +727,6 @@ const translations = {
         searchPlaceholder: "Введите промпт...",
         generateButton: "Генерировать",
         accountLink: "Аккаунт",
-        myAccount: "Мой кабинет",
         modalTitle: "Вход",
         loginButton: "Войти",
         registerButton: "Зарегистрироваться",
@@ -741,7 +745,6 @@ const translations = {
         searchPlaceholder: "Enter prompt...",
         generateButton: "Generate",
         accountLink: "Account",
-        myAccount: "My Account",
         modalTitle: "Login",
         loginButton: "Sign In",
         registerButton: "Register",
@@ -791,14 +794,7 @@ function setLanguage(lang, persist = true) {
     
     // Обновляем ссылку на аккаунт
     const accountLink = document.getElementById('account-link');
-    if (accountLink) {
-        // Если пользователь авторизован, показываем "Мой кабинет"/"My Account"
-        if (accountLink.getAttribute('data-authenticated') === 'true') {
-            accountLink.textContent = t.myAccount;
-        } else if (accountLink.textContent === 'Аккаунт' || accountLink.textContent === 'Account') {
-            accountLink.textContent = t.accountLink;
-        }
-    }
+    if (accountLink && accountLink.dataset.authenticated !== 'true') accountLink.textContent = t.accountLink;
 
     // Отправляем выбор языка на сервер
     const preference = persist ? structoPost('/set_language', {

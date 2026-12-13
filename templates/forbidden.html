@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Доступ закрыт · Structo</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body class="auth-screen">
+    <main class="auth-card login-page">
+        {% include 'structo_brand.html' %}
+        <h1>Доступ закрыт</h1>
+        <p>{{ description }}</p>
+        <a class="user-action auth-primary" href="{{ url_for('index') }}">На главную</a>
+    </main>
+</body>
+</html>

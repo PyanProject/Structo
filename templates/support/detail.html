@@ -1,0 +1,18 @@
+{% extends 'support/base.html' %}
+{% from 'crm/forms.html' import ticket_label, timestamp %}
+{% from 'support/thread.html' import conversation, reply_form with context %}
+{% block title %}Обращение №{{ ticket.id }}{% endblock %}
+{% block content %}
+    <h1>Обращение №{{ ticket.id }}</h1>
+    <section class="support-panel">
+        <h2>{{ ticket.subject }}</h2>
+        <p>{{ ticket_label(ticket.status) }} · Создано {{ timestamp(ticket.created_at) }}</p>
+        <p>Последнее сообщение {{ timestamp(ticket.last_message_at) }}</p>
+        {{ conversation(ticket, messages) }}
+        {% if ticket.status == 'closed' %}
+            <p{% if error %} role="alert"{% endif %}>Обращение закрыто. Ответ можно отправить после повторного открытия администратором.</p>
+        {% else %}
+            {{ reply_form(url_for('support.reply', ticket_id=ticket.id), error, body, 'Отправить сообщение') }}
+        {% endif %}
+    </section>
+{% endblock %}

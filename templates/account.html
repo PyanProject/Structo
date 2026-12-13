@@ -100,10 +100,7 @@
             </div>
 
             <!-- Вкладки для навигации по разделам профиля -->
-            <div class="account-tabs">
-                <button class="tab-btn active" data-tab="models">Мои модели</button>
-                <button class="tab-btn" data-tab="settings">Настройки</button>
-            </div>
+            {% include 'account_tabs.html' %}
 
             <!-- Контент вкладок -->
             <div class="tab-content">
@@ -176,7 +173,7 @@
 
         <!-- Упрощенный футер -->
         <footer class="footer">
-            <div class="copyright">&copy; Structo, 2024-2025</div>
+            <div class="copyright">{% include 'copyright.html' %}</div>
             <div class="version">beta 1.1</div>
         </footer>
     </div>

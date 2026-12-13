@@ -1,0 +1,29 @@
+{% from 'crm/forms.html' import csrf, timestamp with context %}
+{% macro thread_message(message, admin_view=false) %}
+    <li class="support-message support-message-{{ message.author_role }}">
+        <div class="support-message-meta">
+            <strong>{{ 'Поддержка' if message.author_role == 'admin' else 'Клиент' if admin_view else 'Вы' }}</strong>
+            {% if admin_view %}<span>№{{ message.author_id }}</span>{% endif %}
+            {{ timestamp(message.created_at) }}
+        </div>
+        <p>{{ message.body }}</p>
+    </li>
+{% endmacro %}
+
+{% macro conversation(ticket, messages, admin_view=false) %}
+    <h2>Переписка</h2>
+    <ol class="support-thread">
+        {{ thread_message(ticket, admin_view) }}
+        {% for message in messages %}{{ thread_message(message, admin_view) }}{% endfor %}
+    </ol>
+{% endmacro %}
+
+{% macro reply_form(action, error, body, label) %}
+    <form class="support-form" method="post" enctype="multipart/form-data" action="{{ action }}">
+        {{ csrf() }}
+        <label for="support-reply">Сообщение</label>
+        <textarea id="support-reply" name="body" rows="4" maxlength="2000" required{% if error %} aria-invalid="true" aria-describedby="support-reply-error" autofocus{% endif %}>{{ body }}</textarea>
+        {% if error %}<p class="field-error" id="support-reply-error" role="alert">{{ error }}</p>{% endif %}
+        <button type="submit" class="user-action">{{ label }}</button>
+    </form>
+{% endmacro %}

@@ -13,7 +13,7 @@ from threading import Lock
 from tempfile import NamedTemporaryFile
 from time import monotonic
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid5
 
 import click
 from flask import Flask, abort, g, jsonify, redirect, render_template, request, send_file, session, url_for
@@ -29,6 +29,7 @@ from generation_artifacts import MAX_OBJ_BYTES, validate_obj
 from translator import TranslationUnavailable, translate_prompt
 from model_converter import ModelConverter
 from structo_db import ArtifactNamespace, AuditEvent, DownloadedFile, GenerationJob, User, db, postgres_url
+from support import support
 
 
 app = Flask(__name__, instance_relative_config=True, static_folder=None)
@@ -56,6 +57,7 @@ if app.config["WORKER_TOKEN"] and not re.fullmatch(r"[a-f0-9]{64}", app.config["
 
 db.init_app(app)
 app.register_blueprint(crm)
+app.register_blueprint(support)
 AUTH_LIMIT = 5
 AUTH_WINDOW_SECONDS = 60
 auth_attempts = defaultdict(deque)
@@ -64,6 +66,7 @@ active_sessions = {}
 active_sessions_lock = Lock()
 DUMMY_PASSWORD_HASH = generate_password_hash(token_hex(32), method="pbkdf2:sha256")
 MODEL_STEM = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,139}")
+GENERATION_REQUEST_NAMESPACE = UUID("43c85387-9d8a-48dd-894d-afccf16109dc")
 JOB_ARTIFACT = re.compile(
     r"job-([a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})\.obj",
     re.IGNORECASE | re.ASCII,
@@ -175,7 +178,7 @@ def protect_request():
     if request.method not in {"GET", "HEAD", "OPTIONS"}:
         expected = session.get("csrf_token")
         supplied = request.headers.get("X-CSRF-Token")
-        if supplied is None and request.blueprint == crm.name:
+        if supplied is None and request.blueprint in {crm.name, support.name}:
             supplied = request.form.get("csrf_token")
         if not (expected and supplied and supplied.isascii() and hmac.compare_digest(expected, supplied)):
             abort(403, description="Недействительный CSRF-токен")
@@ -196,12 +199,14 @@ def protect_request():
 
     if request.blueprint == crm.name:
         require_admin()
+    elif request.blueprint == support.name:
+        require_user()
 
 
 @app.context_processor
 def script_nonce():
     g.script_nonce = token_hex(24)
-    return {"script_nonce": g.script_nonce}
+    return {"script_nonce": g.script_nonce, "current_year": datetime.now().year}
 
 
 @app.after_request
@@ -268,7 +273,7 @@ def require_admin():
 
 
 def is_protected_page(endpoint):
-    return endpoint in PROTECTED_PAGES or endpoint.startswith(f"{crm.name}.")
+    return endpoint in PROTECTED_PAGES or endpoint.startswith((f"{crm.name}.", f"{support.name}."))
 
 
 def login_return_to(value):
@@ -469,13 +474,37 @@ def submit_generation():
     if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 500 or not prompt.strip().isprintable():
         abort(400, description="Enter a printable prompt of 1 to 500 characters.")
     prompt = prompt.strip()
+    key = request.headers.get("Idempotency-Key")
+    if key is not None and not re.fullmatch(r"[A-Za-z0-9._~-]{1,128}", key):
+        abort(400, description="Некорректный ключ запроса.")
+    job_id = uuid5(GENERATION_REQUEST_NAMESPACE, f"{user.id}:{key}") if key is not None else None
+    queue.lock_owner(user.id)
+    queue.expire_leases(GenerationJob.owner_id == user.id)
+    existing = db.session.get(GenerationJob, job_id) if job_id is not None else None
+    if existing is not None:
+        if existing.owner_id != user.id or existing.prompt != prompt:
+            return jsonify(success=False, code="idempotency_key_conflict",
+                           message="Этот ключ уже использован для другого запроса."), 409
+        return generation_submission(existing)
+    active = queue.active_job(user.id)
+    if active is not None:
+        state = generation_state(active)
+        db.session.commit()
+        return jsonify(success=False, code=queue.ACTIVE_JOB_EXISTS, message=queue.ACTIVE_JOB_MESSAGE, job=state), 409
     translated = local_generation_prompt(prompt)
     job = GenerationJob(owner_id=user.id, prompt=prompt,
                         translated_prompt=translated if translated != prompt else None)
+    if job_id is not None:
+        job.id = job_id
     db.session.add(job)
     db.session.flush()
+    return generation_submission(job)
+
+
+def generation_submission(job):
     status_url = url_for("generation_progress", job_id=job.id)
-    response = jsonify(success=True, job_id=job.id, status=job.state, status_url=status_url)
+    response = jsonify(success=True, job_id=job.id, status=job.state, status_url=status_url,
+                       created_at=job.created_at.isoformat())
     db.session.commit()
     return response, 202, {"Location": status_url}
 
@@ -494,16 +523,33 @@ def generation_progress(job_id):
     job = db.session.execute(db.select(GenerationJob).where(*scope)).scalar_one_or_none()
     if job is None:
         abort(404)
-    result = dict(job_id=job.id, status=job.state, attempts=job.attempts, prompt=job.prompt)
+    result = generation_state(job)
+    if expired:
+        db.session.commit()
+    return jsonify(result)
+
+
+@app.get("/generation_current")
+def generation_current():
+    user = require_user()
+    expired = queue.expire_leases(GenerationJob.owner_id == user.id)
+    current = queue.current_job(user.id)
+    result = generation_state(current) if current is not None else None
+    if expired:
+        db.session.commit()
+    return jsonify(active=result is not None and result["status"] in queue.ACTIVE_STATES, job=result)
+
+
+def generation_state(job):
+    result = dict(job_id=job.id, status=job.state, attempts=job.attempts, prompt=job.prompt,
+                  created_at=job.created_at.isoformat())
     if job.state == "succeeded":
         filename = queue.filename(job.id)
         result.update(
             filename=filename, model_url=url_for("serve_model", filename=filename),
             download_url=url_for("download_model", filename=filename),
         )
-    if expired:
-        db.session.commit()
-    return jsonify(result)
+    return result
 
 
 @app.post("/worker/claim")

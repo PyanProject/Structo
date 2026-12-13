@@ -1,0 +1,15 @@
+{% set support_section = request.blueprint == 'support' %}
+{% set en = session.get('lang') == 'en' %}
+<nav class="account-tabs" aria-label="{{ 'Account sections' if en else 'Разделы личного кабинета' }}">
+    {% if support_section %}
+        <a class="tab-btn" href="{{ url_for('account') }}">{{ 'My models' if en else 'Мои модели' }}</a>
+    {% else %}
+        <button type="button" class="tab-btn active" data-tab="models" aria-current="location">{{ 'My models' if en else 'Мои модели' }}</button>
+    {% endif %}
+    <a id="account-support-tab" class="tab-btn{% if support_section %} active{% endif %}" href="{{ url_for('support.index') }}"{% if support_section %} aria-current="location"{% endif %}>{{ 'Support' if en else 'Поддержка' }}</a>
+    {% if support_section %}
+        <a class="tab-btn" href="{{ url_for('account') }}#settings-tab">{{ 'Settings' if en else 'Настройки' }}</a>
+    {% else %}
+        <button type="button" class="tab-btn" data-tab="settings">{{ 'Settings' if en else 'Настройки' }}</button>
+    {% endif %}
+</nav>

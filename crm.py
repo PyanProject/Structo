@@ -1,7 +1,6 @@
 """Administrator CRM routes. The application request guard authenticates the blueprint."""
 
 from datetime import timedelta
-from unicodedata import category
 from uuid import UUID
 
 from flask import Blueprint, abort, g, jsonify, redirect, render_template, request, url_for
@@ -9,9 +8,11 @@ from sqlalchemy import case, func, literal, null, union_all
 
 import generation_queue as queue
 from structo_db import (
-    AuditEvent, CustomerNote, GenerationError, GenerationJob, Subscription, SupportTicket, Tariff, User,
+    AuditEvent, CustomerNote, GenerationError, GenerationJob, Subscription, SupportMessage, SupportTicket, Tariff, User,
     WorkerHeartbeat, db,
 )
+from support import (TICKET_STATES, TICKET_TRANSITIONS, add_reply, check_fields, form_text, get_ticket,
+                     reply_fields, thread, ticket_fields)
 
 
 crm = Blueprint("crm", __name__, url_prefix="/admin")
@@ -31,8 +32,8 @@ AUDIT_FIELDS = {
     "crm_tariff_assigned": {"previous_tariff_id": int, "tariff_id": int},
     "crm_note_added": {"customer_id": int},
     "crm_ticket_opened": {"customer_id": int},
-    "crm_ticket_status_changed": {"customer_id": int, "previous_status": ("open", "closed"),
-                                  "status": ("open", "closed")},
+    "crm_ticket_status_changed": {"customer_id": int, "previous_status": TICKET_STATES, "status": TICKET_STATES},
+    "crm_ticket_replied": {"customer_id": int},
     "crm_job_retried": {"previous_attempts": int, "last_error": tuple(ERROR_DETAILS)},
 }
 
@@ -45,6 +46,8 @@ def crm_page_error(error):
         # Keep the application JSON error contract for POST requests.
         return jsonify(success=False, message=error.description, error=error.description), error.code
     description = CRM_ERROR_MESSAGES[error.code]
+    if error.code == 403:
+        return render_template("forbidden.html", lang="ru", description=description), 403
     if error.code == 400:
         description = error.description
     return render_template("crm/error.html", description=description), error.code
@@ -54,22 +57,6 @@ def audit(action, target_type, target_id, **details):
     db.session.add(AuditEvent(
         user_id=g.user.id, action=action, target_type=target_type, target_id=str(target_id), details=details,
     ))
-
-
-def form_text(field, label, limit, errors, *, multiline=False):
-    value = request.form.get(field, "")
-    if multiline:
-        value = value.replace("\r\n", "\n").replace("\r", "\n")
-    for character in value:
-        # Space separators include NBSP. Joiners support emoji and ordinary script shaping.
-        if (character.isprintable() or category(character) == "Zs"
-                or character in "\u200c\u200d" or (multiline and character in "\n\t")):
-            continue
-        errors[field] = f"Поле «{label}» содержит недопустимые управляющие символы или символы форматирования."
-        break
-    if field not in errors and (not value.strip() or len(value) > limit):
-        errors[field] = f"Поле «{label}» должно содержать от 1 до {limit} символов."
-    return value
 
 
 def customer_form_error(user_id, operation, errors, *, ticket_id=None):
@@ -220,8 +207,13 @@ def render_user(user_id, *, operation=None, errors=None, ticket_id=None):
     tariffs = db.session.scalars(db.select(Tariff).order_by(Tariff.id)).all()
     notes = db.session.scalars(db.select(CustomerNote).filter_by(customer_id=user_id)
                                .order_by(CustomerNote.id.desc())).all()
-    tickets = db.session.scalars(db.select(SupportTicket).filter_by(customer_id=user_id)
-                                 .order_by(SupportTicket.id.desc())).all()
+    replies = db.select(func.count()).where(SupportMessage.ticket_id == SupportTicket.id).scalar_subquery()
+    latest = (db.select(SupportMessage.body).where(SupportMessage.ticket_id == SupportTicket.id)
+              .order_by(SupportMessage.created_at.desc(), SupportMessage.id.desc()).limit(1).scalar_subquery())
+    tickets = db.session.execute(
+        db.select(SupportTicket, replies + 1, func.left(func.coalesce(latest, SupportTicket.body), 181))
+        .where(SupportTicket.customer_id == user_id).order_by(SupportTicket.last_message_at.desc(), SupportTicket.id.desc())
+    ).all()
     history = db.session.execute(
         db.select(GenerationJob.id, GenerationJob.created_at,
                   effective_job_state(func.statement_timestamp()).label("status"))
@@ -272,12 +264,10 @@ def add_note(user_id):
 @crm.post("/users/<int:user_id>/tickets")
 def open_ticket(user_id):
     db.get_or_404(User, user_id)
-    errors = {}
-    subject = form_text("subject", "Тема", 150, errors)
-    body = form_text("body", "Описание", 2000, errors, multiline=True)
+    subject, body, errors = ticket_fields()
     if errors:
         return customer_form_error(user_id, "ticket", errors)
-    ticket = SupportTicket(customer_id=user_id, author_id=g.user.id, subject=subject, body=body)
+    ticket = SupportTicket(customer_id=user_id, author_id=g.user.id, author_role="admin", subject=subject, body=body)
     db.session.add(ticket)
     db.session.flush()
     audit("crm_ticket_opened", "support_ticket", ticket.id, customer_id=user_id)
@@ -287,19 +277,77 @@ def open_ticket(user_id):
 
 @crm.post("/users/<int:user_id>/tickets/<int:ticket_id>/status")
 def change_ticket_status(user_id, ticket_id):
-    ticket = db.session.scalar(db.select(SupportTicket).filter_by(id=ticket_id, customer_id=user_id).with_for_update())
-    if ticket is None:
-        abort(404)
+    ticket = get_ticket(ticket_id, customer_id=user_id, lock=True)
+    error = change_status(ticket)
+    if error:
+        return customer_form_error(user_id, "status", {"status": error}, ticket_id=ticket_id)
+    return user_redirect(user_id)
+
+
+def change_status(ticket):
+    check_fields("status")
     status = request.form.get("status")
-    if status not in {"open", "closed"}:
-        return customer_form_error(user_id, "status", {"status": "Выберите допустимый статус обращения."},
-                                   ticket_id=ticket_id)
+    if status != ticket.status and status not in TICKET_TRANSITIONS[ticket.status]:
+        return "Выберите допустимый статус обращения."
     if status != ticket.status:
         audit("crm_ticket_status_changed", "support_ticket", ticket.id,
-              customer_id=user_id, previous_status=ticket.status, status=status)
+              customer_id=ticket.customer_id, previous_status=ticket.status, status=status)
         ticket.status = status
         db.session.commit()
-    return user_redirect(user_id)
+
+
+@crm.get("/tickets")
+def tickets():
+    status = request.args.get("status", "")
+    if status and status not in TICKET_STATES:
+        abort(400, description="Выберите допустимый статус обращения.")
+    page_number = request.args.get("page", 1, type=int)
+    if not 1 <= page_number <= 2**31 - 1:
+        abort(404)
+    query = db.select(SupportTicket, User.username).join(User, User.id == SupportTicket.customer_id)
+    if status:
+        query = query.where(SupportTicket.status == status)
+    rows = db.session.execute(query.order_by(SupportTicket.last_message_at.desc(), SupportTicket.id.desc())
+                              .offset((page_number - 1) * 30).limit(31)).all()
+    if not rows and page_number > 1:
+        abort(404)
+    return render_template("crm/tickets.html", rows=rows[:30], status=status, states=TICKET_STATES,
+                           page=page_number, has_next=len(rows) > 30)
+
+
+def render_ticket(ticket, *, error=None, status_error=None, body=""):
+    customer = db.session.get(User, ticket.customer_id)
+    return render_template("crm/ticket.html", ticket=ticket, customer=customer, messages=thread(ticket),
+                           transitions=TICKET_TRANSITIONS[ticket.status], error=error,
+                           status_error=status_error, body=body)
+
+
+@crm.get("/tickets/<int:ticket_id>")
+def ticket_detail(ticket_id):
+    return render_ticket(get_ticket(ticket_id))
+
+
+@crm.post("/tickets/<int:ticket_id>/messages")
+def ticket_reply(ticket_id):
+    ticket = get_ticket(ticket_id, lock=True)
+    if ticket.status == "closed":
+        return render_ticket(ticket, error="Сначала откройте обращение повторно."), 409
+    body, error = reply_fields()
+    if error:
+        return render_ticket(ticket, error=error, body=body), 400
+    add_reply(ticket, body, "admin")
+    audit("crm_ticket_replied", "support_ticket", ticket.id, customer_id=ticket.customer_id)
+    db.session.commit()
+    return redirect(url_for("crm.ticket_detail", ticket_id=ticket_id), code=303)
+
+
+@crm.post("/tickets/<int:ticket_id>/status")
+def ticket_status(ticket_id):
+    ticket = get_ticket(ticket_id, lock=True)
+    error = change_status(ticket)
+    if error:
+        return render_ticket(ticket, status_error=error), 400
+    return redirect(url_for("crm.ticket_detail", ticket_id=ticket_id), code=303)
 
 
 def effective_job_state(now):
@@ -359,11 +407,21 @@ def render_job(job_id, *, refresh=False, retry_error=None):
 
 @crm.post("/jobs/<uuid:job_id>/retry")
 def retry_job(job_id):
-    queue.expire_leases(GenerationJob.id == job_id)
+    owner = db.session.scalar(db.select(GenerationJob.owner_id).where(GenerationJob.id == job_id))
+    if owner is None:
+        abort(404)
+    queue.lock_owner(owner)
+    queue.expire_leases(GenerationJob.owner_id == owner)
     job = db.get_or_404(GenerationJob, job_id, with_for_update=True)
+    message = None
     if job.state != "failed":
         message = "Повторить можно только задачу с ошибкой."
+    elif queue.active_job(owner) is not None:
+        message = queue.ACTIVE_JOB_MESSAGE
+    if message:
         if request.mimetype not in {"application/x-www-form-urlencoded", "multipart/form-data"}:
+            if message == queue.ACTIVE_JOB_MESSAGE:
+                return jsonify(success=False, code=queue.ACTIVE_JOB_EXISTS, message=message, error=message), 409
             abort(409, description=message)
         db.session.rollback()
         return render_job(job_id, retry_error=message), 409

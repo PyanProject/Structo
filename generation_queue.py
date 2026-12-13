@@ -5,7 +5,7 @@ from uuid import uuid4
 from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
-from structo_db import GenerationError, GenerationJob as Job, WorkerHeartbeat, db
+from structo_db import GenerationError, GenerationJob as Job, User, WorkerHeartbeat, db
 
 
 LEASE = timedelta(seconds=60)
@@ -13,6 +13,33 @@ MAX_ATTEMPTS = 3
 CLAIM_LOCK = 0x53545203
 LEASE_EXPIRED = "lease_expired"
 WORKER_FAILED = "worker_failed"
+ACTIVE_STATES = ("queued", "running")
+ACTIVE_JOB_EXISTS = "active_job_exists"
+ACTIVE_JOB_MESSAGE = "У вас уже есть активная задача. Дождитесь её завершения, чтобы создать новую модель"
+
+
+def lock_owner(owner_id):
+    # Every path that increases the active count must lock the same owner first.
+    # PostgreSQL FOR NO KEY UPDATE coexists with the worker's foreign-key checks.
+    db.session.execute(select(User.id).where(User.id == owner_id).with_for_update(key_share=True)).scalar_one()
+
+
+def active_job(owner_id):
+    return db.session.scalar(
+        select(Job).where(Job.owner_id == owner_id, Job.state.in_(ACTIVE_STATES))
+        .order_by((Job.state == "running").desc(), Job.created_at, Job.id).limit(1)
+    )
+
+
+def current_job(owner_id):
+    # One snapshot selects both the active job and the fallback terminal result.
+    active = Job.state.in_(ACTIVE_STATES)
+    order = case((Job.state == "running", 0), (Job.state == "queued", 1), else_=2)
+    return db.session.scalar(
+        select(Job).where(Job.owner_id == owner_id)
+        .order_by(order, case((active, Job.created_at)), case((active, Job.id)),
+                  func.coalesce(Job.finished_at, Job.created_at).desc(), Job.created_at.desc(), Job.id.desc()).limit(1)
+    )
 
 
 def expired_lease(now):

@@ -15,7 +15,6 @@ const promptGuideTranslationsW = {
         example2: "Двухэтажный дом",
         example3: "Человек из пластилина",
         backButton: "Вернуться на главную",
-        copyright: "&copy; Structo, 2024-2025",
         version: "alpha v.1.5"
     },
     en: {
@@ -31,7 +30,6 @@ const promptGuideTranslationsW = {
         example2: "Two-story house",
         example3: "Man from plasticine",
         backButton: "Back to Main Page",
-        copyright: "&copy; Structo, 2024-2025",
         version: "alpha v.1.5"
     }
 };
@@ -73,10 +71,6 @@ function setLanguage(lang, persist = true) {
         const buttonText = backButton.innerHTML.split('</svg>')[1].trim();
         backButton.innerHTML = backButton.innerHTML.replace(buttonText, t.backButton);
     }
-    
-    // Update footer
-    const copyright = document.querySelector('.copyright');
-    if (copyright) copyright.innerHTML = t.copyright;
     
     const version = document.querySelector('.version');
     if (version) version.textContent = t.version;

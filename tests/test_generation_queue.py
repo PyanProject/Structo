@@ -259,7 +259,11 @@ class GenerationQueueTests(unittest.TestCase):
         self.assertEqual(journal.data.count(f'href="{detail_url}"'.encode()), MAX_ATTEMPTS)
 
     def test_concurrent_claim_assigns_only_one_job(self):
-        first, second = self.submit(), self.submit()
+        first = self.submit()
+        other = self.sign_in("demo-other")
+        submitted = self.user_post(other, "/generate_model", {"prompt": "Synthetic other model"})
+        self.assertEqual(submitted.status_code, 202)
+        second = submitted.json
         start = Barrier(8)
 
         def claim():
@@ -272,9 +276,120 @@ class GenerationQueueTests(unittest.TestCase):
         winner = next(response.json for response in claims if response.status_code == 200)
         self.assertEqual(winner["job_id"], first["job_id"])
         self.assertEqual(self.owner.get(first["status_url"]).json["status"], "running")
-        self.assertEqual(self.owner.get(second["status_url"]).json["status"], "queued")
+        self.assertEqual(other.get(second["status_url"]).json["status"], "queued")
         self.assertEqual(self.complete(winner).status_code, 204)
         self.assertEqual(self.worker_post("claim").json["job_id"], second["job_id"])
+
+    def test_owner_limit_covers_active_states_and_legacy_queue(self):
+        first = self.submit()
+        post = lambda: self.user_post(self.owner, "/generate_model", {"prompt": "Synthetic second model"})
+
+        def blocked(job_id):
+            response = post()
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json["code"], "active_job_exists")
+            self.assertEqual(response.json["job"]["job_id"], job_id)
+
+        blocked(first["job_id"])
+        with self.app.app_context():
+            original = db.session.get(GenerationJob, UUID(first["job_id"]))
+            legacy = GenerationJob(owner_id=original.owner_id, prompt="Pre-limit queued job")
+            db.session.add(legacy)
+            db.session.flush()
+            legacy_id = str(legacy.id)
+            db.session.commit()
+        claim = self.worker_post("claim").json
+        blocked(first["job_id"])
+        self.expire(claim)
+        blocked(first["job_id"])
+        claim = self.worker_post("claim").json
+        self.assertEqual(self.worker_post("fail", claim).status_code, 204)
+        blocked(first["job_id"])
+        claim = self.worker_post("claim").json
+        self.assertEqual(self.complete(claim).status_code, 204)
+        blocked(legacy_id)
+        for _ in range(MAX_ATTEMPTS):
+            claim = self.worker_post("claim").json
+            self.assertEqual(claim["job_id"], legacy_id)
+            self.assertEqual(self.worker_post("fail", claim).status_code, 204)
+        current = self.owner.get('/generation_current').json
+        self.assertEqual((current['active'], current['job']['status']), (False, 'failed'))
+        self.assertEqual(post().status_code, 202)
+
+    def parallel_owner_clients(self, count):
+        clients = [self.app.test_client() for _ in range(count)]
+        for client in clients:
+            for name in ('structo_csrf', self.app.config['SESSION_COOKIE_NAME']):
+                client.set_cookie(name, self.owner.get_cookie(name).value)
+        return clients
+
+    def test_concurrent_same_owner_submissions_create_one_active_job(self):
+        clients = self.parallel_owner_clients(6)
+        barrier = Barrier(len(clients), timeout=10)
+
+        def submit(client):
+            barrier.wait()
+            return self.user_post(client, '/generate_model', {'prompt': 'Concurrent request'})
+
+        with ThreadPoolExecutor(max_workers=len(clients)) as pool:
+            results = list(pool.map(submit, clients))
+        self.assertEqual(sorted(r.status_code for r in results), [202, 409, 409, 409, 409, 409])
+        self.assertEqual(len({(r.json.get('job') or r.json)['job_id'] for r in results}), 1)
+        with self.app.app_context():
+            self.assertEqual(GenerationJob.query.count(), 1)
+
+    def test_concurrent_completion_and_new_submission_preserve_active_limit(self):
+        first = self.submit()
+        worker_job = self.worker_post('claim').json
+        barrier = Barrier(2, timeout=10)
+
+        def run(action):
+            barrier.wait()
+            return action()
+
+        def submit():
+            return self.user_post(self.owner, '/generate_model', {'prompt': 'After completion'})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            completed = pool.submit(run, lambda: self.complete(worker_job))
+            successor = pool.submit(run, submit)
+            self.assertEqual(completed.result(timeout=15).status_code, 204)
+            response = successor.result(timeout=15)
+        self.assertIn(response.status_code, (202, 409))
+        if response.status_code == 409:
+            self.assertEqual(response.json['code'], 'active_job_exists')
+            self.assertEqual(submit().status_code, 202)
+        self.assertEqual(self.owner.get(first['status_url']).json['status'], 'succeeded')
+        with self.app.app_context():
+            self.assertEqual(GenerationJob.query.filter_by(state='queued').count(), 1)
+
+    def test_idempotent_submission_replays_after_completion_and_is_owner_scoped(self):
+        def submit(client, prompt, key='same-key'):
+            return client.post('/generate_model', json={'prompt': prompt}, headers={
+                'X-CSRF-Token': client.get_cookie('structo_csrf').value, 'Idempotency-Key': key,
+            })
+
+        first = submit(self.owner, 'Same prompt')
+        self.assertEqual(first.status_code, 202)
+        self.assertEqual(submit(self.owner, 'Same prompt').json, first.json)
+        changed = submit(self.owner, 'Different prompt')
+        self.assertEqual((changed.status_code, changed.json['code']), (409, 'idempotency_key_conflict'))
+        self.assertEqual(submit(self.owner, 'Same prompt', 'bad key').status_code, 400)
+        self.assertEqual(self.complete(self.worker_post('claim').json).status_code, 204)
+        replay = submit(self.owner, 'Same prompt')
+        self.assertEqual((replay.status_code, replay.json['job_id'], replay.json['status']),
+                         (202, first.json['job_id'], 'succeeded'))
+        current = self.owner.get('/generation_current').json
+        self.assertFalse(current['active'])
+        self.assertEqual(current['job']['job_id'], first.json['job_id'])
+        other = self.sign_in('demo-other')
+        self.assertIsNone(other.get('/generation_current').json['job'])
+        independent = submit(other, 'Same prompt')
+        self.assertEqual(independent.status_code, 202)
+        self.assertNotEqual(independent.json['job_id'], first.json['job_id'])
+        self.assertEqual(self.app.test_client().get('/generation_current').status_code, 401)
+        with self.app.app_context():
+            self.assertEqual(GenerationJob.query.count(), 2)
 
     def test_local_translation_precedes_enqueue_and_history_keeps_original(self):
         examples = {"синий куб": "blue cube", "красный robot": "red robot"}
@@ -644,12 +759,28 @@ class GenerationQueueTests(unittest.TestCase):
             job = submitted.value.json()
             progress = page.locator("#progress-text[role='status']")
             expect(progress).to_contain_text("Ожидание в очереди")
+            expect(page.locator("#saved-generation-jobs, #pause-generation, #resume-generation")).to_have_count(0)
+            expect(page.locator("#generate-button")).to_be_disabled()
+            expect(page.locator("#search-input")).to_be_disabled()
+            expect(page.locator("body")).not_to_contain_text(job["job_id"])
+            peer = context.new_page()
+            peer.goto(origin + "/generate")
+            expect(peer.locator("#progress-text")).to_have_text("Ожидание в очереди…")
+            expect(peer.locator("#generate-button")).to_be_disabled()
             with ThreadPoolExecutor(max_workers=1) as pool, TemporaryDirectory() as staging:
                 fake_worker = pool.submit(poll, WorkerAPI(server.server_port, self.worker_token),
                                           fake_shap_e, "fake", staging, True)
                 try:
+                    expect(peer.locator("#progress-text")).to_contain_text("Создание модели")
+                    page.close()
+                    page = context.new_page()
+                    progress = page.locator("#progress-text[role='status']")
+                    current_path = origin + '/generation_current'
+                    page.route(current_path, lambda route: route.fulfill(status=503, body='Temporary failure'), times=1)
+                    page.goto(origin + '/generate')
+                    expect(progress).to_contain_text('Нет связи')
                     expect(progress).to_contain_text("Создание модели")
-                    with page.expect_response(lambda response: response.url == origin + job["status_url"]):
+                    with page.expect_response(lambda response: response.url == current_path):
                         page.reload()
                     expect(progress).to_contain_text("Создание модели")
                 finally:
@@ -657,10 +788,11 @@ class GenerationQueueTests(unittest.TestCase):
                 self.assertEqual(fake_worker.result(timeout=30), 0)
             expect(progress).to_be_hidden()
             expect(page.locator("#download-button")).to_be_visible(timeout=15000)
+            expect(page.locator('#generate-button')).to_be_enabled()
             result = self.owner.get(job["status_url"]).json
             with page.expect_response(lambda response: response.url.startswith(origin + result["model_url"] + "?t=")):
                 page.locator("#refresh-button").click()
-            expect(page.locator("#model-load-status")).to_have_text("Модель загружена.")
+            expect(page.locator("#model-load-status")).to_have_text("Модель готова.")
             with self.owner.get(result["download_url"]) as response:
                 self.assertEqual(response.data, OBJ)
                 self.assertIn("attachment", response.headers["Content-Disposition"])
@@ -672,6 +804,12 @@ class GenerationQueueTests(unittest.TestCase):
                 page.locator('#format-select-form button[type="submit"]').click()
             self.assertEqual(downloaded.value.suggested_filename, result["filename"][:-4] + "_stl.stl")
 
+            reopened = context.new_page()
+            reopened.goto(origin + '/generate')
+            expect(reopened.locator('#model-load-status')).to_have_text('Модель готова.')
+            expect(reopened.locator('#generate-button')).to_be_enabled()
+            self.assertTrue(any(item['id'] == job['job_id'] for item in self.owner.get('/user_models').json['models']))
+
             full_view = context.new_page()
             full_view.set_viewport_size({"width": 420, "height": 800})
             page_errors = []
@@ -680,6 +818,9 @@ class GenerationQueueTests(unittest.TestCase):
             status = full_view.locator("#model-load-status")
             expect(status).to_have_text("Модель загружена.")
             instructions = full_view.locator(".viewer-controls p")
+            expect(instructions).to_be_hidden()
+            full_view.locator(".viewer-help summary").click()
+            expect(instructions).to_be_visible()
             for instruction in ("вращает", "масштаб", "перемещает"):
                 expect(instructions).to_contain_text(instruction)
             # Inspect the camera that actually draws the model and move it out of frame.
@@ -709,7 +850,7 @@ class GenerationQueueTests(unittest.TestCase):
             with full_view.expect_response(
                 lambda response: response.url.startswith(origin + result["model_url"] + "?t=")
             ) as refreshed:
-                full_view.locator("#refresh-button").click()
+                full_view.get_by_role("button", name="Перезагрузить модель").click()
             self.assertEqual(refreshed.value.status, 200)
             expect(status).to_have_text("Модель загружена.")
             self.assertEqual(page_errors, [])

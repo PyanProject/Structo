@@ -83,13 +83,33 @@ class SupportTicket(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     customer_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
     author_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    author_role = db.Column(db.String(8), nullable=False, server_default="admin")
     subject = db.Column(db.String(150), nullable=False)
     body = db.Column(db.String(2000), nullable=False)
-    status = db.Column(db.String(6), nullable=False, server_default="open")
+    status = db.Column(db.String(11), nullable=False, server_default="open")
     created_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
+    last_message_at = db.Column(db.DateTime(timezone=True), nullable=False, server_default=db.func.now())
 
     __table_args__ = (
-        db.CheckConstraint("status IN ('open', 'closed')", name="support_ticket_status"),
+        db.CheckConstraint("status IN ('open', 'in_progress', 'closed')", name="support_ticket_status"),
+        db.CheckConstraint("author_role IN ('customer', 'admin')", name="support_ticket_author_role"),
+        db.Index("support_ticket_activity", last_message_at, id),
+        db.Index("support_ticket_status_activity", status, last_message_at, id),
+        db.Index("support_ticket_customer_activity", customer_id, last_message_at, id),
+    )
+
+
+class SupportMessage(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    ticket_id = db.Column(db.Integer, db.ForeignKey("support_ticket.id", ondelete="CASCADE"), nullable=False)
+    author_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    author_role = db.Column(db.String(8), nullable=False)
+    body = db.Column(db.String(2000), nullable=False)
+    created_at = db.Column(db.DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        db.CheckConstraint("author_role IN ('customer', 'admin')", name="support_message_author_role"),
+        db.Index("support_message_chronology", ticket_id, created_at, id),
     )
 
 

@@ -1,8 +1,10 @@
 {% if g.user %}
 <div class="account-menu">
     <button class="btn-link" id="account-link" type="button" aria-expanded="false" aria-controls="user-menu"
-            data-authenticated="true">{{ 'My account' if lang == 'en' else 'Мой кабинет' }}</button>
+            data-authenticated="true">{{ g.user.username }}</button>
+    <span class="account-name-tooltip" aria-hidden="true">{{ g.user.username }}</span>
     <div id="user-menu" hidden>
+        <p class="account-name-full" tabindex="0">{{ g.user.username }}</p>
         <a id="profile-button" class="user-action" href="{{ url_for('account') }}">{{ 'Profile' if lang == 'en' else 'Личный кабинет' }}</a>
         <button id="logout-button" class="user-action" type="button">{{ 'Sign out' if lang == 'en' else 'Выйти' }}</button>
     </div>

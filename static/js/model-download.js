@@ -1,6 +1,19 @@
-function downloadStatus(message) {
+let downloadNoticeTimer;
+let downloadNoticeVersion = 0;
+
+function downloadStatus(message, temporary = false) {
+    clearTimeout(downloadNoticeTimer);
+    const version = ++downloadNoticeVersion;
     const status = document.getElementById('format-download-status');
-    if (status) status.textContent = message;
+    if (status) {
+        status.textContent = message;
+        if (temporary) {
+            downloadNoticeTimer = setTimeout(() => {
+                if (version === downloadNoticeVersion) status.textContent = '';
+            }, 4000);
+        }
+    }
+    return version;
 }
 
 async function chooseModelFormat(filename, prompt, isCurrent = () => true) {
@@ -58,7 +71,7 @@ function closeFormatSelectModal() {
 
 async function convertAndDownload(filename, format, prompt = '') {
     const english = document.documentElement?.lang === 'en';
-    downloadStatus(english ? 'Converting model…' : 'Конвертация модели…');
+    const version = downloadStatus(english ? 'Converting model…' : 'Конвертация модели…');
     try {
         const response = await structoPost(`/api/convert/${filename}`, {
             body: JSON.stringify({ format, prompt: prompt || 'Без описания' }),
@@ -75,8 +88,10 @@ async function convertAndDownload(filename, format, prompt = '') {
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
-        downloadStatus(english ? 'Download started.' : 'Скачивание началось.');
+        if (version === downloadNoticeVersion) downloadStatus(english ? 'Download started.' : 'Скачивание началось.', true);
     } catch {
-        downloadStatus(english ? 'Could not download the converted model.' : 'Не удалось скачать конвертированную модель.');
+        if (version === downloadNoticeVersion) {
+            downloadStatus(english ? 'Could not download the converted model.' : 'Не удалось скачать конвертированную модель.');
+        }
     }
 }

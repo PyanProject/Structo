@@ -1,0 +1,38 @@
+{% extends 'support/base.html' %}
+{% from 'crm/forms.html' import csrf, field_attributes, field_error, pagination, ticket_label, timestamp with context %}
+{% block content %}
+    <h1>Поддержка</h1>
+    <section class="support-panel" aria-labelledby="support-new">
+        <h2 id="support-new">Новое обращение</h2>
+        <form class="support-form" method="post" enctype="multipart/form-data" action="{{ url_for('support.create') }}">
+            {{ csrf() }}
+            <label for="support-subject">Тема</label>
+            <input id="support-subject" name="subject" value="{{ values.get('subject', '') }}" required maxlength="150"{{ field_attributes('support-subject', 'subject', errors) }}>
+            {{ field_error('support-subject', errors.get('subject')) }}
+            <label for="support-body">Описание</label>
+            <textarea id="support-body" name="body" rows="4" required maxlength="2000"{{ field_attributes('support-body', 'body', errors) }}>{{ values.get('body', '') }}</textarea>
+            {{ field_error('support-body', errors.get('body')) }}
+            <button type="submit" class="user-action">Создать обращение</button>
+        </form>
+    </section>
+    <section class="support-panel" aria-labelledby="support-list">
+        <h2 id="support-list">Мои обращения</h2>
+        {% if tickets.items %}
+            <ul class="support-list">
+                {% for ticket in tickets.items %}
+                    <li>
+                        <a href="{{ url_for('support.detail', ticket_id=ticket.id) }}">№{{ ticket.id }} · {{ ticket.subject }}</a>
+                        <dl>
+                            <dt>Статус</dt><dd>{{ ticket_label(ticket.status) }}</dd>
+                            <dt>Создано</dt><dd>{{ timestamp(ticket.created_at) }}</dd>
+                            <dt>Последнее сообщение</dt><dd>{{ timestamp(ticket.last_message_at) }}</dd>
+                        </dl>
+                    </li>
+                {% endfor %}
+            </ul>
+            {{ pagination(tickets, 'support.index') }}
+        {% else %}
+            <p>У вас пока нет обращений.</p>
+        {% endif %}
+    </section>
+{% endblock %}

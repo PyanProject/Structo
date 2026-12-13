@@ -85,11 +85,9 @@ function setAccountLanguage(lang) {
     const email = document.getElementById('profile-email');
     if (email && (!email.textContent || email.textContent === 'Загрузка...' || email.textContent === 'Loading...')) email.textContent = t.loading;
     // Вкладки
-    const tabBtns = document.querySelectorAll('.tab-btn');
-    if (tabBtns.length > 1) {
-        tabBtns[0].textContent = t.modelsTab;
-        tabBtns[1].textContent = t.settingsTab;
-    }
+    document.querySelector('[data-tab="models"]').textContent = t.modelsTab;
+    document.querySelector('[data-tab="settings"]').textContent = t.settingsTab;
+    document.querySelector('#account-support-tab').textContent = lang === 'en' ? 'Support' : 'Поддержка';
     // Пустой блок моделей
     const modelsEmpty = document.getElementById('models-empty');
     if (modelsEmpty) {
@@ -246,23 +244,28 @@ function openRecoveryModal() {
 
 // Инициализация вкладок
 function initTabs() {
-    const tabButtons = document.querySelectorAll('.tab-btn');
+    const tabButtons = document.querySelectorAll('button[data-tab]');
     const tabPanes = document.querySelectorAll('.tab-pane');
 
     tabButtons.forEach(button => {
         button.addEventListener('click', function() {
             // Убираем активные классы у всех кнопок и панелей
-            tabButtons.forEach(btn => btn.classList.remove('active'));
+            tabButtons.forEach(btn => {
+                btn.classList.remove('active');
+                btn.removeAttribute('aria-current');
+            });
             tabPanes.forEach(pane => pane.classList.remove('active'));
 
             // Добавляем активный класс к нажатой кнопке
             this.classList.add('active');
+            this.setAttribute('aria-current', 'location');
 
             // Отображаем соответствующую панель
             const tabId = this.getAttribute('data-tab');
             document.getElementById(`${tabId}-tab`).classList.add('active');
         });
     });
+    if (location.hash === '#settings-tab') document.querySelector('[data-tab="settings"]').click();
 }
 
 // Загрузка профиля пользователя

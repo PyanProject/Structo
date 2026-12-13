@@ -11,7 +11,7 @@ from werkzeug.security import generate_password_hash
 from werkzeug.serving import make_server
 
 from test_secure_baseline import DownloadedFile, OBJ, PASSWORD, User, app, db, init_local_db
-from app import user_artifact_directory
+from app import auth_attempts, user_artifact_directory
 
 
 class BrowserSecureBaselineTests(unittest.TestCase):
@@ -52,6 +52,7 @@ class BrowserSecureBaselineTests(unittest.TestCase):
         cls.addClassCleanup(cls.browser.close)
 
     def setUp(self):
+        self.enterContext(patch.dict(auth_attempts, clear=True))
         context = self.browser.new_context(service_workers="block")
         self.addCleanup(context.close)
         context.route("**/*", lambda route: (
@@ -173,7 +174,7 @@ class BrowserSecureBaselineTests(unittest.TestCase):
 
     def test_generator_requires_sign_in_and_stops_progress(self):
         self.page.goto(self.origin + "/generate")
-        expect(self.page.locator("#generator-status")).to_contain_text("ещё не связывался")
+        expect(self.page.locator("#generator-status")).to_have_text("Генератор пока недоступен. Задачи можно добавить в очередь.")
         self.page.locator("#search-input").fill("synthetic blue cube")
         button = self.page.locator("#generate-button")
         with self.page.expect_response(lambda response: response.url == self.origin + "/generate_model") as result:
@@ -188,6 +189,98 @@ class BrowserSecureBaselineTests(unittest.TestCase):
         expect(self.page.locator("#progress-container")).to_be_hidden()
         expect(self.page.locator("#progress-text")).to_have_text("")
         expect(button).to_be_enabled()
+
+    def test_mobile_login_long_username_and_denied_page(self):
+        username = '<synthetic-name>' + 'W' * 110
+        with app.app_context():
+            db.session.add(User(username=username, email='long-browser@example.invalid',
+                                password=generate_password_hash(PASSWORD, method='pbkdf2:sha256')))
+            db.session.commit()
+        self.page.set_viewport_size({"width": 340, "height": 740})
+        response = self.page.goto(self.origin + "/admin/dashboard")
+        self.assertEqual(response.status, 200)
+        expect(self.page).to_have_url(self.origin + '/login?next=/admin/dashboard')
+        expect(self.page.get_by_role('link', name='Structo', exact=True)).to_be_visible()
+        expect(self.page.get_by_role('link', name='На главную')).to_have_attribute('href', '/')
+        self.assertTrue(self.page.evaluate('document.documentElement.scrollWidth === document.documentElement.clientWidth'))
+        self.page.locator('#login-username').fill(username)
+        self.page.locator('#login-password').fill('incorrect')
+        self.page.locator('#login-button').click()
+        expect(self.page.locator('#login-status')).to_have_text('Неверный логин или пароль.')
+        self.page.locator('#login-password').fill(PASSWORD)
+        with self.page.expect_response(lambda response: response.url == self.origin + '/admin/dashboard') as denied:
+            self.page.locator('#login-button').click()
+        self.assertEqual(denied.value.status, 403)
+        expect(self.page.get_by_role('heading', name='Доступ закрыт')).to_be_visible()
+        expect(self.page.locator('#crm-navigation')).to_have_count(0)
+        self.page.goto(self.origin + '/generate')
+        button = self.page.locator('#account-link')
+        expect(button).to_have_text(username)
+        expect(button.locator('*')).to_have_count(0)
+        self.assertTrue(button.evaluate('(element) => element.scrollWidth > element.clientWidth'))
+        widths = self.page.evaluate('''() => {
+            const {scrollWidth, clientWidth} = document.documentElement;
+            const overflow = [...document.querySelectorAll('body *')].filter(element =>
+                element.getBoundingClientRect().right > clientWidth + 1).map(element =>
+                [element.tagName, element.id, element.getBoundingClientRect().right]).slice(0, 12);
+            return {scrollWidth, clientWidth, overflow};
+        }''')
+        self.assertEqual(widths['scrollWidth'], widths['clientWidth'], widths)
+        self.page.keyboard.press('Tab')
+        button.focus()
+        expect(self.page.locator('.account-name-tooltip')).to_be_visible()
+        self.page.keyboard.press('Enter')
+        expect(button).to_have_attribute('aria-expanded', 'true')
+        expect(self.page.locator('.account-name-full')).to_have_text(username)
+        menu = self.page.locator('#user-menu .user-action')
+        self.assertEqual(menu.nth(0).bounding_box()['height'], menu.nth(1).bounding_box()['height'])
+        self.assertEqual(menu.nth(0).bounding_box()['width'], menu.nth(1).bounding_box()['width'])
+        self.page.keyboard.press('Escape')
+        expect(button).to_have_attribute('aria-expanded', 'false')
+
+    def test_prompt_uses_dark_paint_with_native_chromium_autofill(self):
+        self.page.goto(self.origin + '/generate')
+        prompt = self.page.locator('#search-input')
+        style = "element => { const s = getComputedStyle(element); return [s.backgroundColor, s.webkitTextFillColor, s.boxShadow]; }"
+        self.assertEqual(prompt.evaluate(style)[:2], ['rgb(30, 30, 30)', 'rgb(240, 240, 240)'])
+        prompt.fill('Manual synthetic prompt')
+        expect(prompt).to_be_focused()
+        self.assertEqual(prompt.evaluate(style)[:2], ['rgb(30, 30, 30)', 'rgb(240, 240, 240)'])
+        # A synthetic address form makes Chrome's actual autofill engine apply its native paint to this field.
+        prompt.evaluate('''element => {
+            const form = document.createElement('form');
+            element.before(form);
+            form.autocomplete = 'on';
+            element.autocomplete = 'address-line1';
+            element.name = 'line1';
+            element.value = '';
+            form.append(element);
+            for (const [name, hint] of [['city', 'address-level2'], ['zip', 'postal-code']]) {
+                const field = document.createElement('input');
+                field.name = name;
+                field.autocomplete = hint;
+                form.append(field);
+            }
+        }''')
+        cdp = self.page.context.new_cdp_session(self.page)
+        cdp.send('Autofill.enable')
+        root = cdp.send('DOM.getDocument')['root']['nodeId']
+        node = cdp.send('DOM.querySelector', {'nodeId': root, 'selector': '#search-input'})['nodeId']
+        field = cdp.send('DOM.describeNode', {'nodeId': node})['node']['backendNodeId']
+        prompt.focus()
+        cdp.send('Autofill.trigger', {'fieldId': field, 'address': {'fields': [
+            {'name': 'ADDRESS_HOME_LINE1', 'value': 'Synthetic blue sphere'},
+            {'name': 'ADDRESS_HOME_CITY', 'value': 'Testville'},
+            {'name': 'ADDRESS_HOME_ZIP', 'value': '12345'},
+        ]}})
+        expect(prompt).to_have_value('Synthetic blue sphere')
+        self.assertTrue(prompt.evaluate("element => element.matches(':-webkit-autofill')"))
+        for disabled in (False, True):
+            prompt.evaluate('(element, disabled) => element.disabled = disabled', disabled)
+            _, color, shadow = prompt.evaluate(style)
+            self.assertEqual(color, 'rgb(240, 240, 240)')
+            self.assertIn('rgb(30, 30, 30)', shadow)
+            self.assertIn('inset', shadow)
 
 
 if __name__ == "__main__":

@@ -90,17 +90,19 @@
             {{ field_error('description', ticket_errors.get('body')) }}
             <button type="submit">Создать обращение</button>
         </form>
-        {% for ticket in tickets %}
+        {% for ticket, message_count, preview in tickets %}
             <article>
                 <h3>#{{ ticket.id }} {{ ticket.subject }}</h3>
-                <small>{{ ticket_label(ticket.status) }} · {{ timestamp(ticket.created_at) }} · Администратор №{{ ticket.author_id }}</small>
-                <p class="multiline">{{ ticket.body }}</p>
+                <small>{{ ticket_label(ticket.status) }} · {{ timestamp(ticket.created_at) }} · {{ 'Администратор' if ticket.author_role == 'admin' else 'Клиент' }} №{{ ticket.author_id }}</small>
+                <p>Сообщений: {{ message_count }} · Последнее сообщение {{ timestamp(ticket.last_message_at) }}</p>
+                <p class="multiline">{{ preview[:180] }}{% if preview|length > 180 %}…{% endif %}</p>
+                <p><a href="{{ url_for('crm.ticket_detail', ticket_id=ticket.id) }}">Открыть обращение</a></p>
                 <form method="post" action="{{ url_for('crm.change_ticket_status', user_id=user.id, ticket_id=ticket.id) }}">
                     {{ csrf() }}
                     {% set status_errors = errors if error_ticket_id == ticket.id else {} %}
                     {% set status_id = 'ticket-status-' ~ ticket.id %}
-                    <button id="{{ status_id }}" name="status" type="submit" value="{{ 'closed' if ticket.status == 'open' else 'open' }}"{{ field_attributes(status_id, 'status', status_errors) }}>
-                        {{ 'Закрыть обращение' if ticket.status == 'open' else 'Открыть обращение повторно' }}
+                    <button id="{{ status_id }}" name="status" type="submit" value="{{ 'open' if ticket.status == 'closed' else 'closed' }}"{{ field_attributes(status_id, 'status', status_errors) }}>
+                        {{ 'Открыть обращение повторно' if ticket.status == 'closed' else 'Закрыть обращение' }}
                     </button>
                     {{ field_error(status_id, status_errors.get('status')) }}
                 </form>

@@ -206,6 +206,20 @@ a:hover {
     border-color: var(--accent-color);
 }
 
+#search-input { color-scheme: dark; }
+#search-input:-webkit-autofill {
+    -webkit-box-shadow: 0 0 0 1000px var(--bg-secondary) inset;
+    -webkit-text-fill-color: var(--text-color);
+    caret-color: var(--text-color);
+}
+#search-input:autofill {
+    box-shadow: 0 0 0 1000px var(--bg-secondary) inset;
+    -webkit-text-fill-color: var(--text-color);
+}
+#search-input:disabled { opacity: 1; background: var(--bg-secondary); color: var(--text-color); }
+#generate-button:disabled { opacity: .58; cursor: default; }
+#generate-button:focus-visible { outline: 2px solid #f4d47c; outline-offset: 3px; }
+
 /* Круглая кнопка со стрелкой внутри input */
 .btn-circle {
     position: absolute;
@@ -492,6 +506,11 @@ a:hover {
     max-width: 400px;
     position: relative;
     box-shadow: 0 15px 40px rgba(0, 0, 0, 0.3);
+}
+
+.modal, .password-recovery-content {
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
 }
 
 .close-modal {
@@ -2307,6 +2326,8 @@ a:hover {
 
 .user-details {
     text-align: center;
+    max-width: 100%;
+    overflow-wrap: anywhere;
 }
 
 .username {
@@ -2323,6 +2344,7 @@ a:hover {
 /* Вкладки */
 .account-tabs {
     display: flex;
+    flex-wrap: wrap;
     margin-bottom: 20px;
     border-bottom: 1px solid rgba(255, 255, 255, 0.1);
 }
@@ -2336,11 +2358,14 @@ a:hover {
     cursor: pointer;
     transition: all 0.2s;
     position: relative;
+    line-height: 1.5;
 }
 
 .tab-btn:hover {
     color: var(--text-color);
 }
+
+.tab-btn:focus-visible { outline: 2px solid #f4d47c; outline-offset: -2px; }
 
 .tab-btn.active {
     color: var(--accent-color);
@@ -2558,24 +2583,12 @@ a:hover {
 
 @media (max-width: 480px) {
     .account-tabs {
-        flex-direction: column;
-        gap: 10px;
-        border-bottom: none;
+        gap: 4px;
     }
     
     .tab-btn {
-        border-radius: 8px;
-        background-color: var(--bg-secondary);
-    }
-    
-    .tab-btn.active {
-        background: var(--gradient-button);
-        -webkit-background-clip: none;
-        -webkit-text-fill-color: white;
-    }
-    
-    .tab-btn.active::after {
-        display: none;
+        padding-inline: 8px;
+        font-size: .875rem;
     }
     
     .models-grid {
@@ -2661,6 +2674,8 @@ a:hover {
     margin: auto;
     padding: 24px;
     width: min(90%, 36rem);
+    max-height: calc(100dvh - 2rem);
+    overflow-y: auto;
     box-shadow: 0 5px 20px rgba(0, 0, 0, 0.3);
 }
 
@@ -2728,6 +2743,52 @@ a.user-action:is(:hover, :focus-visible, :active) {
 
 .account-menu {
     position: relative;
+    flex: none;
+    max-width: min(11rem, 24vw);
+}
+
+#account-link[aria-controls="user-menu"] {
+    display: block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.account-name-tooltip,
+.account-name-full {
+    overflow-wrap: anywhere;
+    white-space: normal;
+}
+
+.header-right:has(.account-menu) { gap: 8px; min-inline-size: 0; }
+.account-name-full {
+    max-height: 5rem;
+    overflow-y: auto;
+    user-select: all;
+    color: var(--text-secondary);
+    font-size: .8rem;
+}
+
+.account-name-tooltip {
+    display: none;
+    position: absolute;
+    z-index: 101;
+    top: 100%;
+    right: 0;
+    width: max-content;
+    max-width: min(18rem, 75vw);
+    max-height: 7rem;
+    overflow: auto;
+    pointer-events: none;
+    padding: .5rem .75rem;
+    border-radius: 6px;
+    background: #232331;
+    color: var(--text-color);
+}
+
+#account-link[aria-expanded="false"]:is(:hover, :focus-visible) + .account-name-tooltip {
+    display: block;
 }
 
 #account-link:is(:hover, :focus-visible, :active) {
@@ -2740,7 +2801,9 @@ a.user-action:is(:hover, :focus-visible, :active) {
     position: absolute;
     z-index: 100;
     right: 0;
-    min-width: max-content;
+    width: min(13rem, 75vw);
+    max-height: calc(100dvh - 4rem);
+    overflow-y: auto;
     background: #191923;
     padding: 10px;
     border-radius: 8px;
@@ -2752,6 +2815,14 @@ a.user-action:is(:hover, :focus-visible, :active) {
     gap: 8px;
 }
 
+#user-menu .user-action {
+    display: flex;
+    align-items: center;
+    min-height: 40px;
+    width: 100%;
+    text-align: start;
+}
+
 .viewer-controls {
     display: flex;
     flex-wrap: wrap;
@@ -2761,8 +2832,39 @@ a.user-action:is(:hover, :focus-visible, :active) {
 }
 
 .viewer-controls p {
+    margin-top: .55rem;
+    color: var(--text-secondary);
+}
+
+.viewer-help {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.viewer-help[open] {
     flex-basis: 100%;
 }
+
+.viewer-help summary {
+    color: #c4b5fd;
+    cursor: pointer;
+}
+
+.generator-status,
+.model-generator-section .progress-container {
+    margin-block: .75rem;
+    padding: .75rem 1rem;
+    border: 1px solid #49445d;
+    border-radius: 10px;
+    background: var(--bg-secondary);
+}
+
+.generator-status[data-state="available"] { border-inline-start: 3px solid #82e1ac; }
+.generator-status:is([data-state="stale"], [data-state="missing"], [data-state="unknown"]) {
+    border-inline-start: 3px solid #f4d47c;
+}
+
+.model-prompt { overflow-wrap: anywhere; }
 
 .result-box > canvas,
 .model-thumbnail > canvas {
@@ -2794,9 +2896,101 @@ a.user-action:is(:hover, :focus-visible, :active) {
     color: #f4f4f5;
 }
 
+.auth-screen {
+    display: grid;
+    place-items: center;
+    padding: 1rem;
+}
+
 .login-page {
-    width: min(90%, 26rem);
-    margin: 10vh auto;
+    width: min(100%, 28rem);
+}
+
+.auth-card,
+.support-panel {
+    padding: clamp(1rem, 4vw, 2rem);
+    border: 1px solid #49445d;
+    border-radius: 16px;
+    background: var(--bg-secondary);
+    overflow-wrap: anywhere;
+}
+
+.auth-card h1,
+.auth-card > p {
+    margin-block: .75rem;
+}
+
+.auth-logo,
+.auth-logo:hover {
+    color: #c4b5fd;
+    font-weight: 700;
+    width: fit-content;
+}
+
+.auth-primary {
+    background: #5542ae;
+    border-color: #9682ef;
+}
+
+.login-remember {
+    display: flex;
+    align-items: center;
+    gap: .5rem;
+}
+
+.login-remember input { accent-color: var(--primary-color); }
+#login-status:not(:empty) { color: #ff9aab; }
+
+.login-page input:not([type="checkbox"]),
+.support-form :is(input:not([type="hidden"]), textarea) {
+    width: 100%;
+    min-width: 0;
+    padding: .65rem;
+    background: var(--bg-color);
+    color: var(--text-color);
+    border: 1px solid #747487;
+    border-radius: 6px;
+}
+
+.auth-card :is(input, a, button):focus-visible,
+.support-page :is(input, textarea, a, button):focus-visible,
+.viewer-help summary:focus-visible {
+    outline: 2px solid #f4d47c;
+    outline-offset: 3px;
+}
+
+.support-page {
+    display: grid;
+    gap: 1rem;
+    width: min(calc(100% - 2rem), 54rem);
+    margin: 2rem auto;
+}
+
+.support-panel { display: grid; gap: .8rem; }
+.support-form { display: grid; gap: .55rem; }
+.support-form button { justify-self: start; }
+.support-form textarea { resize: vertical; }
+.support-form .field-error { color: #ff9aab; }
+.support-confirmation { color: #82e1ac; }
+.support-list,
+.support-thread { display: grid; gap: .75rem; list-style: none; }
+.support-list li,
+.support-message { background: var(--bg-tertiary); border-radius: 8px; padding: .75rem; }
+.support-page a:is(:not(.user-action), :hover) { color: #c4b5fd; }
+.support-list dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: .45rem; }
+.support-list dd { margin: 0; }
+.support-message { border-inline-start: 3px solid #747487; }
+.support-message-admin { border-inline-start-color: #a28bec; }
+.support-message p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.support-message-meta { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: .35rem; }
+
+@media (max-width: 420px) {
+    .header:has(#account-link) { padding-inline: 8px; }
+    .header:has(#account-link) .logo { flex: none; }
+    .header:has(#account-link) .header-right { min-width: 0; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+    .header:has(#account-link) .btn-link { padding-inline: 5px; }
+    .header:has(#account-link) .lang-btn { padding-inline: 3px; }
+    .account-menu { max-width: 22vw; }
 }
 
 .login-page form,
@@ -2806,12 +3000,8 @@ a.user-action:is(:hover, :focus-visible, :active) {
 }
 
 .login-page form {
-    margin-top: 1rem;
+    margin-block: 1rem;
     gap: 14px;
-}
-
-.login-page input:not([type="checkbox"]) {
-    padding: 8px;
 }
 
 #error-message {

@@ -1687,7 +1687,7 @@
                 </div>
             </div>
             <div class="footer-bottom">
-                <p>&copy; Structo, 2024-2025. Все права защищены.</p>
+                <p>{% include 'copyright.html' %}. <span data-footer-rights>Все права защищены.</span></p>
                 <div class="footer-social">
                     <!-- Удалены ссылки на Twitter и Instagram -->
                     <a href="https://github.com/PyanProject/structo" target="_blank" class="social-link">
@@ -1969,7 +1969,7 @@
                 footerLinks[3].textContent = "GitHub";
                 
                 // Копирайт
-                document.querySelector('.footer-bottom p').textContent = `© Structo, 2024-2025. ${t.footerRights}`;
+                document.querySelector('[data-footer-rights]').textContent = t.footerRights;
                 
                 // Добавляем эффект анимации при смене языка
                 document.querySelectorAll('.section-title, .section-description, h3, h4, p').forEach(elem => {

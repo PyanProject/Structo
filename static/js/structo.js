@@ -1,4 +1,4 @@
-function structoPost(path, { body } = {}) {
+function structoPost(path, { body, idempotencyKey, signal } = {}) {
     const url = new URL(path, window.location.origin);
     if (url.origin !== window.location.origin) {
         return Promise.reject(new Error('Invalid request origin'));
@@ -11,8 +11,10 @@ function structoPost(path, { body } = {}) {
         headers: {
             'Content-Type': 'application/json',
             'X-CSRF-Token': token ? token.slice('structo_csrf='.length) : '',
+            ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
         },
         body,
+        signal,
     });
 }
 

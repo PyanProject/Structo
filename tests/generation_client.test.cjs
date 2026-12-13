@@ -3,11 +3,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
+const { webcrypto } = require('node:crypto');
 
 const source = ['../static/js/model-download.js', '../static/scripts.js']
     .map(file => fs.readFileSync(path.join(__dirname, file), 'utf8')).join('\n');
 const jobId = 'c0ffee00-1000-4000-8000-000000000001';
-const statusPath = '/generation_progress/' + jobId;
+const jobState = (status, extras = {}) => ({
+    active: ['queued', 'running'].includes(status), job: { job_id: jobId, prompt: 'Synthetic prompt', status, ...extras },
+});
 const response = (status, body) => ({
     status, ok: status >= 200 && status < 300, json: async () => body,
 });
@@ -41,91 +44,114 @@ function client(overrides) {
         },
         window: { location: { origin: 'http://127.0.0.1:5003' } },
         sessionStorage: storage(), localStorage: storage(), AbortController, AbortSignal, URL, URLSearchParams,
-        clearTimeout() {}, ...overrides,
+        crypto: webcrypto, setTimeout() {}, clearTimeout() {}, ...overrides,
     });
     vm.runInContext(source + '\ngloballang = "en";', sandbox);
     return sandbox;
 }
 
-test('bounds outage retries and keeps the previous job available after reload and a new submission', async () => {
+test('polling backs off during an outage and recovers without submitting a job', async () => {
     const delays = [];
-    const secondJob = 'c0ffee00-1000-4000-8000-000000000002';
-    let submissions = 0;
     let checks = 0;
     let recovering = false;
     const sandbox = client({
-        setTimeout(callback, ms) { delays.push(ms); queueMicrotask(callback); },
-        async structoPost(url) {
-            assert.equal(url, '/generate_model');
-            submissions++;
-            const id = submissions === 1 ? jobId : secondJob;
-            return response(202, { job_id: id, status_url: '/generation_progress/' + id });
-        },
+        setTimeout(callback, ms) { delays.push(ms); },
+        async structoPost() { assert.fail('Polling submitted a job'); },
         async fetch(url, { signal }) {
             assert.ok(signal instanceof AbortSignal);
-            if (url === '/generation_progress/' + secondJob) {
-                return response(200, { job_id: secondJob, status: 'failed' });
-            }
-            assert.equal(url, statusPath);
+            assert.equal(url, '/generation_current');
             checks++;
             if (!recovering) {
                 if (checks === 1) throw new Error('simulated network error');
                 return response(503);
             }
-            return response(200, { job_id: jobId, status: checks === 6 ? 'running' : 'failed' });
+            return response(200, jobState(checks === 7 ? 'running' : 'failed'));
         },
     });
-    await sandbox.generateModel('synthetic cube');
-    assert.equal(checks, 5);
-    assert.deepEqual(delays, [1000, 2000, 4000, 8000]);
-    assert.equal(sandbox.sessionStorage.getItem('savedGenerationIds'), jobId);
-    assert.match(sandbox.document.getElementById('error-message').textContent, /resume tracking/);
-    assert.equal(sandbox.document.getElementById('generate-button').disabled, false);
-    const reloaded = client({ sessionStorage: sandbox.sessionStorage });
-    reloaded.checkForPreviousGeneration();
-    assert.equal(reloaded.document.getElementById('saved-generation-job').options[0].value, jobId);
-    assert.equal(reloaded.document.getElementById('resume-generation').href, '/generate?job=' + jobId);
-    await sandbox.generateModel('synthetic next model');
-    assert.equal(submissions, 2);
-    assert.equal(sandbox.sessionStorage.getItem('savedGenerationIds'), jobId);
+    vm.runInContext('trackGenerations = true;', sandbox);
+    for (let i = 0; i < 6; i++) await sandbox.refreshGeneration();
+    assert.deepEqual(delays, [1000, 2000, 4000, 8000, 16000, 16000]);
+    assert.match(sandbox.document.getElementById('progress-text').textContent, /Connection interrupted/);
+    assert.equal(sandbox.document.getElementById('generate-button').disabled, true);
     recovering = true;
-    await sandbox.generateModel('', jobId);
-    assert.equal(checks, 7);
-    assert.equal(submissions, 2);
-    assert.equal(sandbox.sessionStorage.getItem('savedGenerationIds'), '');
+    await sandbox.refreshGeneration();
+    assert.equal(sandbox.document.getElementById('progress-text').textContent, 'Generating model…');
+    assert.equal(delays.at(-1), 2000);
+    await sandbox.refreshGeneration();
+    assert.equal(sandbox.document.getElementById('progress-text').textContent, '');
+    assert.match(sandbox.document.getElementById('error-message').textContent, /Generation failed/);
     assert.equal(sandbox.document.getElementById('generate-button').disabled, false);
+    assert.equal(delays.at(-1), 15000);
 });
 
-test('a brief transport failure recovers and pause only aborts the local status request', async () => {
-    let checks = 0;
-    let statusRequestStarted;
-    const requested = new Promise(resolve => { statusRequestStarted = resolve; });
+test('an older response cannot overwrite the latest generation state', async () => {
+    let recoverOld;
+    let olderSignal;
     const sandbox = client({
-        setTimeout(callback) { queueMicrotask(callback); },
-        async structoPost(url) {
-            assert.equal(url, '/generate_model');
-            return response(202, { job_id: jobId, status_url: statusPath });
-        },
-        async fetch(url, { signal }) {
-            assert.equal(url, statusPath);
-            checks++;
-            if (checks === 1) throw new Error('brief outage');
-            if (checks === 2) return response(200, { job_id: jobId, status: 'running' });
-            statusRequestStarted();
-            return new Promise((resolve, reject) => {
-                signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-            });
+        fetch(url, { signal }) {
+            if (recoverOld) return Promise.resolve(response(200, jobState('running')));
+            olderSignal = signal;
+            return new Promise(resolve => { recoverOld = resolve; });
         },
     });
-    const tracking = sandbox.generateModel('synthetic mesh');
-    await requested;
+    vm.runInContext('trackGenerations = true;', sandbox);
+    const old = sandbox.refreshGeneration();
+    await sandbox.refreshGeneration();
+    assert.equal(olderSignal.aborted, true);
+    recoverOld(response(200, jobState('queued')));
+    await old;
     assert.equal(sandbox.document.getElementById('progress-text').textContent, 'Generating model…');
-    sandbox.document.getElementById('pause-generation').onclick();
-    await tracking;
-    assert.equal(checks, 3);
-    assert.match(sandbox.document.getElementById('error-message').textContent, /Tracking paused/);
-    assert.equal(sandbox.sessionStorage.getItem('savedGenerationIds'), jobId);
-    assert.equal(sandbox.document.getElementById('generate-button').disabled, false);
+    assert.equal(sandbox.document.getElementById('generate-button').disabled, true);
+});
+
+test('download notices time out only while current and leave errors visible', () => {
+    const callbacks = [];
+    const cleared = [];
+    const sandbox = client({
+        setTimeout(callback, ms) { callbacks.push({ callback, ms }); return callbacks.length; },
+        clearTimeout(id) { cleared.push(id); },
+    });
+    const status = sandbox.document.getElementById('format-download-status');
+    sandbox.downloadStatus('Download started.', true);
+    sandbox.downloadStatus('Next download started.', true);
+    assert.deepEqual(callbacks.map(({ ms }) => ms), [4000, 4000]);
+    assert.ok(cleared.includes(1));
+    callbacks[0].callback();
+    assert.equal(status.textContent, 'Next download started.');
+    callbacks[1].callback();
+    assert.equal(status.textContent, '');
+    sandbox.downloadStatus('Download started.', true);
+    sandbox.downloadStatus('Conversion failed.');
+    callbacks[2].callback();
+    assert.equal(status.textContent, 'Conversion failed.');
+    assert.equal(callbacks.length, 3);
+});
+
+test('a lost submission response retries with the same key and recovers the active job', async () => {
+    const keys = [];
+    let reconciled;
+    const restored = new Promise(resolve => { reconciled = resolve; });
+    const sandbox = client({
+        async structoPost(url, options) {
+            assert.equal(url, '/generate_model');
+            keys.push(options.idempotencyKey);
+            if (keys.length === 1) throw new Error('Lost response');
+            return response(202, { job_id: jobId, status: 'queued' });
+        },
+        async fetch(url) {
+            assert.equal(url, '/generation_current');
+            reconciled();
+            return response(200, jobState('queued'));
+        },
+    });
+    vm.runInContext('trackGenerations = true; generationStateKnown = true;', sandbox);
+    await sandbox.generateModel('Synthetic prompt');
+    await restored;
+    assert.equal(keys.length, 2);
+    assert.match(keys[0], /^[a-f0-9-]{36}$/);
+    assert.equal(keys[0], keys[1]);
+    assert.equal(sandbox.document.getElementById('generate-button').disabled, true);
+    assert.equal(sandbox.document.getElementById('progress-text').textContent, 'Waiting in queue…');
 });
 
 test('uses the displayed model and downloads the selected conversion response', async () => {
@@ -174,19 +200,18 @@ test('uses the displayed model and downloads the selected conversion response', 
     ]);
 });
 
-test('restores the tab model before shared storage and falls back to its original OBJ', async () => {
-    const first = client({ fetch: async () => response(503) });
-    const second = client({ localStorage: first.localStorage });
-    first.sessionStorage.setItem('lastModelUrl', '/models/_first.obj');
-    second.localStorage.setItem('lastModelUrl', '/models/second.obj');
-    const reloaded = client({
-        sessionStorage: first.sessionStorage,
-        localStorage: first.localStorage,
-        fetch: async () => response(503),
-    });
-    reloaded.loadModelWithRetry = url => assert.equal(url, '/models/_first.obj');
-    reloaded.checkForPreviousGeneration();
-    vm.runInContext('loadedModelUrl = "/models/_first.obj";', reloaded);
+test('restores only the server result and falls back to downloading that exact OBJ', async () => {
+    const reloaded = client({ fetch: async path => path === '/generation_current'
+        ? response(200, jobState('succeeded', { model_url: '/models/_first.obj' })) : response(503) });
+    reloaded.sessionStorage.setItem('lastModelUrl', '/models/obsolete.obj');
+    reloaded.localStorage.setItem('lastModelUrl', '/models/other-account.obj');
+    reloaded.loadModelWithRetry = url => {
+        assert.equal(url, '/models/_first.obj');
+        vm.runInContext('loadedModelUrl = "/models/_first.obj";', reloaded);
+    };
+    vm.runInContext('trackGenerations = true;', reloaded);
+    await reloaded.refreshGeneration();
+    assert.equal(reloaded.document.getElementById('model-load-status').textContent, '');
     await reloaded.downloadModel();
     assert.equal(reloaded.window.location.href, '/download_model/_first.obj');
 });

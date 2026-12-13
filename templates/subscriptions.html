@@ -57,11 +57,11 @@
             <a href="/generate" class="back-btn">Назад к генератору</a>
         </main>
         <footer class="footer">
-            <div class="copyright">&copy; Structo, 2024-2025</div>
+            <div class="copyright">{% include 'copyright.html' %}</div>
             <div class="version">beta 1.1</div>
         </footer>
     </div>
     <script nonce="{{ script_nonce }}">window.subscription = {{ subscription|default(1)|tojson }};</script>
     <script src="{{ url_for('static', filename='subscriptions.js') }}"></script>
 </body>
-</html> 
+</html>

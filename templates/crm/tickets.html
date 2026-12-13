@@ -1,0 +1,37 @@
+{% extends 'crm/base.html' %}
+{% from 'crm/forms.html' import journal_pagination, ticket_label, timestamp %}
+{% block title %}Обращения{% endblock %}
+{% block content %}
+    <form class="journal-filters" method="get" action="{{ url_for('crm.tickets') }}">
+        <div>
+            <label for="ticket-filter">Статус</label>
+            <select id="ticket-filter" name="status">
+                <option value="">Все статусы</option>
+                {% for state in states %}<option value="{{ state }}"{% if state == status %} selected{% endif %}>{{ ticket_label(state) }}</option>{% endfor %}
+            </select>
+        </div>
+        <button type="submit">Применить фильтр</button>
+    </form>
+    {% if rows %}
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Обращения клиентов">
+            <table>
+                <thead><tr><th scope="col">Номер</th><th scope="col">Пользователь</th><th scope="col">Тема</th><th scope="col">Статус</th><th scope="col">Создано</th><th scope="col">Последнее сообщение</th></tr></thead>
+                <tbody>
+                    {% for ticket, username in rows %}
+                        <tr>
+                            <td><a href="{{ url_for('crm.ticket_detail', ticket_id=ticket.id) }}">№{{ ticket.id }}</a></td>
+                            <td><a href="{{ url_for('crm.user_detail', user_id=ticket.customer_id) }}">{{ username }}</a></td>
+                            <td class="ticket-subject">{{ ticket.subject }}</td>
+                            <td>{{ ticket_label(ticket.status) }}</td>
+                            <td>{{ timestamp(ticket.created_at) }}</td>
+                            <td>{{ timestamp(ticket.last_message_at) }}</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    {% else %}
+        <p>Обращений по заданным условиям нет.</p>
+    {% endif %}
+    {{ journal_pagination('crm.tickets', page, has_next, {'status': status}) }}
+{% endblock %}

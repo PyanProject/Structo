@@ -7,22 +7,24 @@
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
     <script src="{{ url_for('static', filename='js/structo.js') }}"></script>
 </head>
-<body>
-    <main class="login-page">
+<body class="auth-screen">
+    <main class="login-page auth-card">
+        {% include 'structo_brand.html' %}
         <h1>{{ 'Sign in to Structo' if lang == 'en' else 'Вход в Structo' }}</h1>
         <form id="protected-login" data-next="{{ next_page }}" method="post" action="{{ url_for('auth') }}">
             <label>{{ 'Username' if lang == 'en' else 'Логин' }}
-                <input id="login-username" autocomplete="username" required>
+                <input id="login-username" autocomplete="username" maxlength="150" required>
             </label>
             <label>{{ 'Password' if lang == 'en' else 'Пароль' }}
-                <input id="login-password" type="password" autocomplete="current-password" required>
+                <input id="login-password" type="password" autocomplete="current-password" maxlength="1024" required>
             </label>
-            <label><input id="remember-me" type="checkbox">
+            <label class="login-remember"><input id="remember-me" type="checkbox">
                 {{ 'Remember me' if lang == 'en' else 'Запомнить меня' }}
             </label>
-            <button type="submit" class="user-action" id="login-button">{{ 'Sign in' if lang == 'en' else 'Войти' }}</button>
+            <button type="submit" class="user-action auth-primary" id="login-button">{{ 'Sign in' if lang == 'en' else 'Войти' }}</button>
             <p id="login-status" role="alert"></p>
         </form>
+        <a class="user-action" href="{{ url_for('index') }}">{{ 'Back to Structo' if lang == 'en' else 'На главную' }}</a>
     </main>
 </body>
 </html>

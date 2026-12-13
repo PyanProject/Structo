@@ -6,7 +6,8 @@ from datetime import timedelta
 from pathlib import Path
 from secrets import token_hex
 from tempfile import TemporaryDirectory
-from threading import Barrier, Thread
+from threading import Barrier, Event, Thread
+from time import monotonic, sleep
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -20,7 +21,8 @@ from werkzeug.serving import make_server
 
 from generation_queue import MAX_ATTEMPTS, database_time
 from structo_db import (
-    AuditEvent, CustomerNote, GenerationError, GenerationJob, SupportTicket, User, WorkerHeartbeat, db, postgres_url,
+    AuditEvent, CustomerNote, GenerationError, GenerationJob, SupportMessage, SupportTicket, User, WorkerHeartbeat,
+    db, postgres_url,
 )
 
 
@@ -477,9 +479,15 @@ class CRMTests(unittest.TestCase):
         anonymous = self.app.test_client()
         for path in ("/admin/", "/admin/dashboard", "/admin/errors", "/admin/errors?code=worker_failed",
                      "/admin/audit", "/admin/audit?action=crm_job_retried", "/admin/users", self.user_path,
-                     "/admin/jobs", "/admin/jobs?status=failed&page=2", f"/admin/jobs/{job_id}"):
+                     "/admin/jobs", "/admin/jobs?status=failed&page=2", f"/admin/jobs/{job_id}",
+                     "/admin/tickets", f"/admin/tickets/{ticket_id}"):
             with self.subTest(path=path):
-                self.assertEqual(self.member.get(path).status_code, 403)
+                denied = self.member.get(path)
+                self.assertEqual(denied.status_code, 403)
+                self.assertIn("Доступ закрыт".encode(), denied.data)
+                self.assertNotIn(b'crm-navigation', denied.data)
+                self.assertNotIn(b'Synthetic description', denied.data)
+                self.assertEqual(self.admin.get(path).status_code, 200)
                 response = anonymous.get(path)
                 self.assertEqual(response.status_code, 302)
                 self.assertTrue(response.location.startswith("/login?next="))
@@ -490,6 +498,8 @@ class CRMTests(unittest.TestCase):
             (f"{self.user_path}/notes", {"body": "Synthetic note"}),
             (f"{self.user_path}/tickets", {"subject": "Synthetic ticket", "body": "Synthetic description"}),
             (f"{self.user_path}/tickets/{ticket_id}/status", {"status": "closed"}),
+            (f"/admin/tickets/{ticket_id}/messages", {"body": "Synthetic reply"}),
+            (f"/admin/tickets/{ticket_id}/status", {"status": "closed"}),
             (f"/admin/jobs/{job_id}/retry", {}),
         ):
             with self.subTest(path=path):
@@ -503,6 +513,187 @@ class CRMTests(unittest.TestCase):
             self.assertEqual(CustomerNote.query.count(), 0)
             self.assertEqual(SupportTicket.query.count(), 1)
             self.assertEqual(AuditEvent.query.count(), 0)
+
+    def create_support_ticket(self, subject="My synthetic ticket", body="Initial customer message"):
+        response = self.post_form("/account/support", self.member, subject=subject, body=body)
+        self.assertEqual(response.status_code, 303)
+        return response.location, int(response.location.rsplit("/", 1)[1])
+
+    def test_support_conversation_and_administrative_audit(self):
+        self.assertEqual(self.post_form(f"{self.user_path}/notes", body="Private administrator note").status_code, 303)
+        path, ticket_id = self.create_support_ticket()
+        admin_path = f"/admin/tickets/{ticket_id}"
+        self.assertIn(admin_path.encode(), self.admin.get("/admin/tickets?status=open").data)
+        self.assertIn(admin_path.encode(), self.admin.get(self.user_path).data)
+        self.assertIn(path.encode(), self.member.get("/account/support").data)
+        self.assertEqual(self.post_form(admin_path + "/messages", body="Reply from administrator").status_code, 303)
+        self.assertIn(b"Reply from administrator", self.member.get(path).data)
+        self.assertEqual(self.post_form(path + "/messages", self.member, body="Customer follow-up").status_code, 303)
+        customer_card = self.admin.get(self.user_path).data
+        self.assertIn('Сообщений: 3'.encode(), customer_card)
+        self.assertIn('Открыть обращение'.encode(), customer_card)
+        self.assertIn(b'Customer follow-up', customer_card)
+        self.assertNotIn(b'Initial customer message', customer_card)
+        thread = self.admin.get(admin_path).data
+        self.assertLess(thread.index(b"Initial customer message"), thread.index(b"Reply from administrator"))
+        self.assertLess(thread.index(b"Reply from administrator"), thread.index(b"Customer follow-up"))
+        self.assertNotIn(b"Private administrator note", self.member.get(path).data)
+        self.assertEqual(self.post_form(admin_path + "/status", status="in_progress").status_code, 303)
+        self.assertIn("В работе".encode(), self.member.get(path).data)
+        self.assertEqual(self.post_form(admin_path + "/status", status="closed").status_code, 303)
+        self.assertIn("Обращение закрыто".encode(), self.member.get(path).data)
+        self.assertEqual(self.post_form(path + "/messages", self.member, body="After close").status_code, 409)
+        self.assertEqual(self.post_form(admin_path + "/status", status="in_progress").status_code, 400)
+        self.assertEqual(self.post_form(admin_path + "/status", status="open").status_code, 303)
+        self.assertEqual(self.post_form(path + "/messages", self.member, body="After reopen").status_code, 303)
+        with self.app.app_context():
+            ticket = db.session.get(SupportTicket, ticket_id)
+            self.assertEqual((ticket.status, ticket.author_id, ticket.author_role), ("open", self.member_id, "customer"))
+            messages = SupportMessage.query.order_by(SupportMessage.created_at, SupportMessage.id).all()
+            self.assertEqual([(m.author_id, m.author_role, m.body) for m in messages], [
+                (self.admin_id, "admin", "Reply from administrator"),
+                (self.member_id, "customer", "Customer follow-up"),
+                (self.member_id, "customer", "After reopen"),
+            ])
+            self.assertEqual(ticket.last_message_at, messages[-1].created_at)
+            events = AuditEvent.query.filter_by(target_type="support_ticket", target_id=str(ticket_id)).order_by(AuditEvent.id).all()
+            self.assertEqual([event.action for event in events], ["crm_ticket_replied", *(["crm_ticket_status_changed"] * 3)])
+            self.assertEqual([event.details["status"] for event in events[1:]], ["in_progress", "closed", "open"])
+            self.assertTrue(all(event.user_id == self.admin_id and event.created_at for event in events))
+            self.assertEqual(events[0].details, {"customer_id": self.member_id})
+        audit_page = self.admin.get("/admin/audit?action=crm_ticket_replied").data
+        self.assertIn("Ответ на обращение".encode(), audit_page)
+        self.assertNotIn(b"Reply from administrator", audit_page)
+        for endpoint in ('/account/support', path):
+            page = self.member.get(endpoint).data
+            self.assertIn(b'id="account-support-tab" class="tab-btn active"', page)
+
+    def test_support_prevents_cross_owner_access_forged_fields_xss_and_csrf(self):
+        markup = '<script>alert("synthetic")</script>'
+        path, ticket_id = self.create_support_ticket(markup, markup)
+        other = self.sign_in("demo-other")
+        admin_path = f"/admin/tickets/{ticket_id}"
+        self.assertNotIn(path.encode(), other.get("/account/support").data)
+        self.assertEqual(other.get(path).status_code, 404)
+        self.assertEqual(self.member.get('/account/support/2147483648').status_code, 404)
+        self.assertEqual(other.get(path + "/messages/1").status_code, 404)
+        self.assertEqual(self.post_form(path + "/messages", other, body="Unauthorized").status_code, 404)
+        self.assertEqual(self.member.post(path + "/messages", data={"body": "No CSRF"}).status_code, 403)
+        self.assertEqual(self.admin.post(admin_path + "/messages", data={"body": "No CSRF"}).status_code, 403)
+        for field in ("author_id", "customer_id", "author_role", "ticket_id", "message_id"):
+            with self.subTest(field=field):
+                self.assertEqual(self.post_form(path + "/messages", self.member, body="Forged", **{field: 2}).status_code, 400)
+        self.assertEqual(self.post_form("/account/support", self.member, subject="Forged", body="Subject",
+                                        customer_id=self.other_id).status_code, 400)
+        for subject, body in (("", "Description"), ("x" * 151, "Description"), ("Subject", "x" * 2001), ("Subject", " \u00a0")):
+            with self.subTest(subject_length=len(subject), body_length=len(body)):
+                self.assertEqual(self.post_form("/account/support", self.member, subject=subject, body=body).status_code, 400)
+        for body in ("", "x" * 2001, "bad\u202e"):
+            self.assertEqual(self.post_form(path + "/messages", self.member, body=body).status_code, 400)
+        invalid = self.post_form(path + "/messages", self.member, body=markup + "\u202e")
+        self.assertIn(b"&lt;script&gt;", invalid.data)
+        self.assertNotIn(markup.encode(), invalid.data)
+        self.assertEqual(self.post_form(path + "/messages", self.member, body=markup).status_code, 303)
+        for client, url in ((self.member, path), (self.admin, admin_path)):
+            display = client.get(url).data
+            self.assertIn(b"&lt;script&gt;", display)
+            self.assertNotIn(markup.encode(), display)
+        with self.app.app_context():
+            self.assertEqual(SupportTicket.query.count(), 1)
+            self.assertEqual(SupportMessage.query.one().author_id, self.member_id)
+
+    def test_concurrent_close_and_customer_reply_are_serialized(self):
+        import crm as crm_module
+
+        path, ticket_id = self.create_support_ticket()
+        close = f"/admin/tickets/{ticket_id}/status"
+        locked, proceed = Event(), Event()
+        apply_status = crm_module.change_status
+
+        def finish_close(ticket):
+            locked.set()
+            self.assertTrue(proceed.wait(10))
+            return apply_status(ticket)
+
+        with (self.app.app_context(), ThreadPoolExecutor(max_workers=2) as pool,
+              patch.object(crm_module, "change_status", side_effect=finish_close)):
+            closing = pool.submit(self.post_form, close, self.admin, status="closed")
+            try:
+                self.assertTrue(locked.wait(5))
+                replying = pool.submit(self.post_form, path + "/messages", self.member, body="Concurrent customer message")
+                # PostgreSQL must actually block the reply's row read behind the close request.
+                with db.engine.connect().execution_options(isolation_level="AUTOCOMMIT") as observer:
+                    blocked = False
+                    deadline = monotonic() + 5
+                    while not blocked and not replying.done() and monotonic() < deadline:
+                        blocked = observer.scalar(text(
+                            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() "
+                            "AND wait_event_type='Lock' AND query LIKE '%support_ticket%' AND query LIKE '%FOR UPDATE%')"
+                        ))
+                        if not blocked:
+                            sleep(.05)
+                self.assertTrue(blocked)
+            finally:
+                proceed.set()
+            self.assertEqual(closing.result(timeout=10).status_code, 303)
+            self.assertEqual(replying.result(timeout=10).status_code, 409)
+            self.assertEqual(db.session.get(SupportTicket, ticket_id).status, "closed")
+            self.assertEqual(SupportMessage.query.count(), 0)
+            self.assertEqual(AuditEvent.query.filter_by(action="crm_ticket_status_changed").one().details["status"], "closed")
+
+    def test_support_list_filters_and_pages_tickets_without_changing_client_visibility(self):
+        path, own_id = self.create_support_ticket("Visible client ticket")
+        with self.app.app_context():
+            db.session.add_all(SupportTicket(customer_id=self.other_id, author_id=self.admin_id,
+                                             subject=f"Other closed ticket {index}", body="Synthetic description",
+                                             status="closed") for index in range(31))
+            db.session.commit()
+        first = self.admin.get("/admin/tickets?status=closed")
+        second = self.admin.get("/admin/tickets?status=closed&page=2")
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertEqual(first.data.count(b'href="/admin/tickets/'), 30)
+        self.assertEqual(second.data.count(b'href="/admin/tickets/'), 1)
+        self.assertIn(b'page=2&amp;status=closed', first.data)
+        self.assertNotIn(f'href="/admin/tickets/{own_id}"'.encode(), first.data + second.data)
+        self.assertEqual(self.admin.get("/admin/tickets?status=unknown").status_code, 400)
+        owner_list = self.member.get("/account/support").data
+        self.assertIn(path.encode(), owner_list)
+        self.assertNotIn(b"Other closed ticket", owner_list)
+
+    def test_support_migration_keeps_legacy_details_and_persists_new_conversation(self):
+        config = Config(str(ROOT / "alembic.ini"))
+        command.downgrade(config, "20261207_05")
+        with self.app.app_context(), db.engine.begin() as connection:
+            legacy = connection.execute(text(
+                "INSERT INTO support_ticket (customer_id, author_id, subject, body, status, created_at) "
+                "VALUES (:owner, :actor, 'Legacy support', 'Legacy opening message', 'closed', "
+                "'2026-01-02T03:04:05+00:00') RETURNING id, created_at"
+            ), {"owner": self.member_id, "actor": self.admin_id}).one()
+        command.upgrade(config, "head")
+        command.check(config)
+        with self.app.app_context():
+            ticket = db.session.get(SupportTicket, legacy.id)
+            self.assertEqual((ticket.customer_id, ticket.author_id, ticket.author_role, ticket.subject, ticket.body,
+                              ticket.status, ticket.created_at, ticket.last_message_at),
+                             (self.member_id, self.admin_id, "admin", "Legacy support", "Legacy opening message",
+                              "closed", legacy.created_at, legacy.created_at))
+        detail = f"/account/support/{legacy.id}"
+        self.assertEqual(self.post_form(f"/admin/tickets/{legacy.id}/status", status="open").status_code, 303)
+        self.assertEqual(self.post_form(detail + "/messages", self.member, body="Persisted follow-up").status_code, 303)
+        with self.assertRaisesRegex(RuntimeError, "cannot be represented"):
+            command.downgrade(config, "20261207_05")
+        with self.app.app_context():
+            db.engine.dispose()
+        spec = importlib.util.spec_from_file_location("structo_crm_restarted", ROOT / "app.py")
+        restarted = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(restarted)
+        with restarted.app.app_context():
+            self.addCleanup(db.engine.dispose)
+        self.app = restarted.app
+        display = self.sign_in("demo-member").get(detail).data
+        self.assertIn(b"Legacy opening message", display)
+        self.assertIn(b"Persisted follow-up", display)
+        self.assertIn("Открыто".encode(), display)
 
     def test_crm_rechecks_role_and_requires_session_csrf_on_forms(self):
         detail = self.admin.get(self.user_path)
@@ -708,3 +899,32 @@ class CRMTests(unittest.TestCase):
             self.assertEqual(db.session.get(GenerationJob, UUID(job_id)).last_error, "lease_expired")
             self.assertEqual(AuditEvent.query.one().details["last_error"], "lease_expired")
         self.assertEqual(self.post_form(f"/admin/jobs/{uuid4()}/retry").status_code, 404)
+
+    def test_owner_submit_and_admin_retry_share_one_active_slot(self):
+        with self.app.app_context():
+            failed = GenerationJob(owner_id=self.member_id, prompt='Synthetic failure', state='failed')
+            db.session.add(failed)
+            db.session.flush()
+            failed_id = str(failed.id)
+            db.session.commit()
+        path = f'/admin/jobs/{failed_id}/retry'
+        start = Barrier(2, timeout=10)
+
+        def send(client, endpoint, data):
+            start.wait()
+            return client.post(endpoint, json=data, headers={'X-CSRF-Token': client.get_cookie('structo_csrf').value})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            admin = pool.submit(send, self.admin, path, {})
+            user = pool.submit(send, self.member, '/generate_model', {'prompt': 'Concurrent new generation'})
+            admin, user = admin.result(timeout=15), user.result(timeout=15)
+        self.assertIn((admin.status_code, user.status_code), ((303, 409), (409, 202)))
+        denied = admin if admin.status_code == 409 else user
+        self.assertEqual(denied.json['code'], 'active_job_exists')
+        current = self.member.get('/generation_current').json
+        self.assertTrue(current['active'])
+        expected = failed_id if admin.status_code == 303 else user.json['job_id']
+        self.assertEqual(current['job']['job_id'], expected)
+        with self.app.app_context():
+            self.assertEqual(GenerationJob.query.filter_by(owner_id=self.member_id, state='queued').count(), 1)
+            self.assertEqual(AuditEvent.query.filter_by(action='crm_job_retried').count(), int(admin.status_code == 303))

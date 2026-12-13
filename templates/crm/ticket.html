@@ -1,0 +1,28 @@
+{% extends 'crm/base.html' %}
+{% from 'crm/forms.html' import csrf, ticket_label, timestamp with context %}
+{% from 'support/thread.html' import conversation, reply_form with context %}
+{% block title %}Обращение №{{ ticket.id }}{% endblock %}
+{% block content %}
+    <p><a href="{{ url_for('crm.tickets') }}">Все обращения</a></p>
+    <section class="ticket-detail">
+        <h2>{{ ticket.subject }}</h2>
+        <p>Клиент <a href="{{ url_for('crm.user_detail', user_id=customer.id) }}">{{ customer.username }}</a></p>
+        <p>{{ ticket_label(ticket.status) }} · Создано {{ timestamp(ticket.created_at) }}</p>
+        <p>Последнее сообщение {{ timestamp(ticket.last_message_at) }}</p>
+        <form class="ticket-actions" method="post" action="{{ url_for('crm.ticket_status', ticket_id=ticket.id) }}">
+            {{ csrf() }}
+            {% for state in transitions %}
+                <button type="submit" name="status" value="{{ state }}">{{
+                    'Взять в работу' if state == 'in_progress' else 'Закрыть обращение' if state == 'closed' else
+                    'Открыть повторно' if ticket.status == 'closed' else 'Вернуть в статус «Открыто»' }}</button>
+            {% endfor %}
+        </form>
+        {% if status_error %}<p class="field-error" role="alert">{{ status_error }}</p>{% endif %}
+        {{ conversation(ticket, messages, true) }}
+        {% if ticket.status == 'closed' %}
+            <p{% if error %} role="alert"{% endif %}>Сначала откройте обращение повторно.</p>
+        {% else %}
+            {{ reply_form(url_for('crm.ticket_reply', ticket_id=ticket.id), error, body, 'Ответить клиенту') }}
+        {% endif %}
+    </section>
+{% endblock %}

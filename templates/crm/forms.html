@@ -51,7 +51,7 @@
 {%- endmacro %}
 
 {% macro ticket_label(status) -%}
-    {{ {'open': 'Открыто', 'closed': 'Закрыто'}.get(status, 'Неизвестный статус') }}
+    {{ {'open': 'Открыто', 'in_progress': 'В работе', 'closed': 'Закрыто'}.get(status, 'Неизвестный статус') }}
 {%- endmacro %}
 
 {% macro error_label(code) -%}
@@ -68,6 +68,7 @@
         'crm_tariff_assigned': 'Назначение тарифа',
         'crm_note_added': 'Добавление заметки',
         'crm_ticket_opened': 'Создание обращения',
+        'crm_ticket_replied': 'Ответ на обращение',
         'crm_ticket_status_changed': 'Смена статуса обращения',
         'crm_job_retried': 'Повтор генерации'
     }.get(action, 'Другое событие') }}
@@ -75,7 +76,7 @@
 
 {% macro audit_badge(action) -%}
     {% set tone = {'crm_tariff_assigned': 'running', 'crm_note_added': 'queued',
-                   'crm_ticket_opened': 'succeeded', 'crm_ticket_status_changed': 'warning',
+                   'crm_ticket_opened': 'succeeded', 'crm_ticket_replied': 'running', 'crm_ticket_status_changed': 'warning',
                    'crm_job_retried': 'running', 'admin_bootstrapped': 'warning'} %}
     <span class="badge badge-{{ tone.get(action, 'queued') }}" data-action="{{ action }}">{{ audit_label(action) }}</span>
 {%- endmacro %}

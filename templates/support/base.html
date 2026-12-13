@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="ru">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}Поддержка{% endblock %} · Structo</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+</head>
+<body>
+    <main class="support-page">
+        {% include 'account_tabs.html' %}
+        {% for confirmation in get_flashed_messages(category_filter=['support']) %}
+            <p class="support-confirmation" role="status">{{ confirmation }}</p>
+        {% endfor %}
+        {% block content %}{% endblock %}
+    </main>
+</body>
+</html>

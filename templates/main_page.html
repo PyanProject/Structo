@@ -79,8 +79,8 @@
 
             <!-- Строка поиска/ввода промпта -->
             <div class="search-bar">
-                <input id="search-input" class="text-input" type="text" placeholder="Введите промпт...">
-                <button id="generate-button" class="btn-circle" type="button">
+                <input id="search-input" class="text-input" type="text" aria-label="{{ 'Model prompt' if lang == 'en' else 'Описание модели' }}" placeholder="Введите промпт...">
+                <button id="generate-button" class="btn-circle" type="button" aria-label="{{ 'Generate model' if lang == 'en' else 'Создать модель' }}"{% if g.user %} disabled{% endif %}>
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="5" y1="12" x2="19" y2="12"></line>
                         <polyline points="12 5 19 12 12 19"></polyline>
@@ -99,20 +99,14 @@
 
             <!-- Раздел генератора моделей -->
             <div class="model-generator-section">
-                <p id="generator-status" role="status">Проверяем состояние GPU-воркера…</p>
+                <p id="generator-status" class="generator-status" role="status">{{ 'Checking generator availability…' if lang == 'en' else 'Проверяем доступность генератора…' }}</p>
                 <!-- Блок с сообщениями об ошибках -->
-                <div id="error-message" class="error-message" style="display: none;"></div>
-                <div id="saved-generation-jobs" hidden>
-                    <label for="saved-generation-job">{{ 'Saved jobs' if lang == 'en' else 'Сохранённые задачи' }}</label>
-                    <select id="saved-generation-job"></select>
-                    <a id="resume-generation" href="{{ url_for('main_page') }}">{{ 'Resume tracking' if lang == 'en' else 'Продолжить отслеживание' }}</a>
-                </div>
+                <div id="error-message" class="error-message" role="alert" style="display: none;"></div>
                 
                 <!-- Индикатор прогресса генерации -->
                 <div id="progress-container" class="progress-container">
-                    <div class="spinner"></div>
-                    <div id="progress-text" class="progress-text" role="status">Генерация 3D модели...</div>
-                    <button id="pause-generation" type="button" hidden>{{ 'Pause tracking' if lang == 'en' else 'Приостановить отслеживание' }}</button>
+                    <div class="spinner" aria-hidden="true"></div>
+                    <div id="progress-text" class="progress-text" role="status"></div>
                 </div>
             
             <!-- Блок результата с 3D моделью -->
@@ -132,7 +126,7 @@
 
         <!-- Упрощенный футер -->
         <footer class="footer">
-            <div class="copyright">&copy; Structo, 2024-2025</div>
+            <div class="copyright">{% include 'copyright.html' %}</div>
             <div class="version">beta 1.1</div>
         </footer>
     </div>
