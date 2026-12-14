@@ -1,10 +1,9 @@
 """Administrator CRM routes. The application request guard authenticates the blueprint."""
 
-from datetime import timedelta
 from uuid import UUID
 
 from flask import Blueprint, abort, g, jsonify, redirect, render_template, request, url_for
-from sqlalchemy import case, func, literal, null, union_all
+from sqlalchemy import case, func, literal, literal_column, null, union_all
 
 import generation_queue as queue
 from structo_db import (
@@ -26,7 +25,8 @@ CRM_ERROR_MESSAGES = {
     403: "Доступ к CRM разрешён только администраторам.",
     404: "Страница или запись не найдена.",
 }
-ERROR_PERIODS = {"24h": timedelta(hours=24), "7d": timedelta(days=7)}
+# PostgreSQL calendar days can last 23 or 25 hours across a clock change.
+ERROR_PERIODS = {"24h": literal_column("INTERVAL '24 hours'"), "7d": literal_column("INTERVAL '168 hours'")}
 JOB_STATES = ("queued", "running", "succeeded", "failed")
 REFRESH_INTERVAL = 5
 AUDIT_FIELDS = {
@@ -55,8 +55,10 @@ def crm_page_error(error):
 
 
 def audit(action, target_type, target_id, **details):
+    # The request's transaction may have started before another writer took the row lock.
     db.session.add(AuditEvent(
         user_id=g.user.id, action=action, target_type=target_type, target_id=str(target_id), details=details,
+        created_at=func.clock_timestamp(),
     ))
 
 
@@ -110,7 +112,7 @@ def dashboard():
     ).select_from(GenerationJob)).one()
     completed = metrics.succeeded + metrics.failed
     success_rate = 100 * metrics.succeeded / completed if completed else None
-    recent = metrics.last_seen is not None and metrics.as_of - metrics.last_seen < queue.LEASE
+    recent = metrics.last_seen is not None and queue.fresh_contact(metrics.as_of, metrics.last_seen)
     return render_template("crm/dashboard.html", metrics=metrics, success_rate=success_rate,
                            recent=recent, stale_seconds=int(queue.LEASE.total_seconds()),
                            refresh_url=request.full_path.removesuffix("?"), refresh_interval=REFRESH_INTERVAL)
@@ -383,14 +385,14 @@ def jobs():
 
 @crm.get("/jobs/<uuid:job_id>")
 def job_detail(job_id):
-    return render_job(job_id, refresh=True)
+    return render_job(job_id)
 
 
-def render_job(job_id, *, refresh=False, retry_error=None):
+def render_job(job_id, *, retry_error=None):
     job = db.get_or_404(GenerationJob, job_id)
     status = job.state
     now = queue.database_time() if status == "running" else None
-    if now is not None and job.lease_expires_at <= now:
+    if now is not None and not queue.live(job, now):
         status = "failed" if job.attempts >= queue.MAX_ATTEMPTS else "queued"
     expired = job.state == "running" and status != "running"
     error = queue.LEASE_EXPIRED if expired else job.last_error
@@ -400,10 +402,12 @@ def render_job(job_id, *, refresh=False, retry_error=None):
         ended_at = job.lease_expires_at if expired else job.finished_at
     elif status == "running":
         ended_at = now
-    elapsed = (ended_at - job.first_started_at).total_seconds() if ended_at and job.first_started_at else None
+    elapsed = None
+    if ended_at and job.first_started_at:
+        elapsed = (queue.as_utc(ended_at) - queue.as_utc(job.first_started_at)).total_seconds()
     return render_template("crm/job.html", job=job, status=status, error=ERROR_DETAILS.get(error), error_at=error_at,
                            max_attempts=queue.MAX_ATTEMPTS, retry_error=retry_error, elapsed=elapsed,
-                           refresh_url=request.path if refresh else None, refresh_interval=REFRESH_INTERVAL)
+                           refresh_url=url_for("crm.job_detail", job_id=job_id), refresh_interval=REFRESH_INTERVAL)
 
 
 @crm.post("/jobs/<uuid:job_id>/retry")

@@ -19,12 +19,10 @@
             {% endif %}
         </dd>
     </dl>
-    {% if refresh_url or status == 'failed' or retry_error %}
-        <form method="post" action="{{ url_for('crm.retry_job', job_id=job.id) }}"
-              data-refresh-region="retry" data-refresh-visibility{% if status != 'failed' and not retry_error %} hidden{% endif %}>
-            {{ csrf() }}
-            {{ field_error('retry', retry_error) }}
-            <button id="retry" type="submit"{% if retry_error %} aria-describedby="retry-error" autofocus{% endif %}>Повторить генерацию</button>
-        </form>
-    {% endif %}
+    <div id="retry-feedback" data-refresh-region="retry-feedback" role="alert">{{ field_error('retry', retry_error) }}</div>
+    <form method="post" action="{{ url_for('crm.retry_job', job_id=job.id) }}"
+          data-refresh-region="retry" data-refresh-visibility{% if status != 'failed' %} hidden{% endif %}>
+        {{ csrf() }}
+        <button id="retry" type="submit" aria-describedby="retry-feedback"{% if retry_error and status == 'failed' %} autofocus{% endif %}>Повторить генерацию</button>
+    </form>
 {% endblock %}

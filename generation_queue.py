@@ -1,5 +1,5 @@
 """Transactions for the single-slot PostgreSQL generation queue."""
-from datetime import timedelta
+from datetime import timedelta, timezone
 from uuid import uuid4
 
 from sqlalchemy import case, func, select, update
@@ -83,12 +83,22 @@ def claim():
         job.state = "running"
         job.attempts += 1
         job.lease_token = uuid4()
-        job.lease_expires_at = now + LEASE
+        job.lease_expires_at = as_utc(now) + LEASE
     return job
 
 
 def database_time():
     return db.session.scalar(select(func.clock_timestamp()))
+
+
+def as_utc(value):
+    # Arithmetic on two datetimes sharing a zone ignores changes in the UTC offset.
+    # SQLite test clocks already supply naive UTC.
+    return value.astimezone(timezone.utc) if value.tzinfo is not None else value
+
+
+def fresh_contact(as_of, seen):
+    return as_utc(as_of) - as_utc(seen) < LEASE
 
 
 def worker_status():
@@ -98,7 +108,7 @@ def worker_status():
     as_of, seen, running = db.session.execute(select(now, last_seen, busy)).one()
     if seen is None:
         return "offline", "missing"
-    if as_of - seen >= LEASE:
+    if not fresh_contact(as_of, seen):
         return "offline", "stale"
     return ("busy" if running else "available"), "fresh"
 
@@ -118,7 +128,7 @@ def lock_attempt(job_id, token):
 
 
 def live(job, now):
-    return job is not None and job.state == "running" and job.lease_expires_at > now
+    return job is not None and job.state == "running" and as_utc(job.lease_expires_at) > as_utc(now)
 
 
 def retry_or_fail(job, now, reason=WORKER_FAILED):

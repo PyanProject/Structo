@@ -585,7 +585,7 @@ def worker_heartbeat(job_id):
     job = worker_attempt(job_id)
     now = queue.database_time()
     require_live_attempt(job, now)
-    job.lease_expires_at = now + queue.LEASE
+    job.lease_expires_at = queue.as_utc(now) + queue.LEASE
     queue.record_worker_contact(now)
     db.session.commit()
     return "", 204
@@ -666,7 +666,7 @@ def worker_complete(job_id):
             job.finished_at = now
             queue.record_worker_contact(now)
             db.session.flush()
-            if queue.database_time() >= lease_expires_at:
+            if queue.as_utc(queue.database_time()) >= queue.as_utc(lease_expires_at):
                 abort(409, description="Invalid or expired job lease.")
             # A failed or interrupted commit leaves an owner-invisible orphan.
             # A later live attempt may replace it under the same row lock.

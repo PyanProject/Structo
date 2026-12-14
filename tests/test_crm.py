@@ -149,6 +149,42 @@ class CRMTests(unittest.TestCase):
         with self.app.app_context():
             self.assertEqual(GenerationJob.query.filter_by(state="running").count(), 1)
 
+    def test_elapsed_time_and_lease_across_repeated_local_hour(self):
+        import generation_queue as queue
+        from crm import ERROR_PERIODS
+
+        job_id = UUID(self.submit_job())
+        with self.app.app_context():
+            db.session.execute(text("SET LOCAL TIME ZONE 'America/New_York'"))
+            start, end = db.session.execute(text(
+                "SELECT timestamptz '2026-11-01 05:59:30+00', timestamptz '2026-11-01 06:00:30+00'"
+            )).one()
+            self.assertNotEqual(start.utcoffset(), end.utcoffset())
+            with patch.object(queue, "database_time", return_value=start):
+                job = queue.claim()
+            self.assertEqual(job.id, job_id)
+            with self.subTest("lease"):
+                self.assertEqual(job.lease_expires_at.timestamp(), end.timestamp())
+            job.lease_expires_at = end
+            with self.subTest("still live before rollback"):
+                self.assertTrue(queue.live(job, start))
+                self.assertFalse(queue.live(job, end))
+            with self.subTest("heartbeat"):
+                self.assertFalse(queue.fresh_contact(end, start))
+            job.state = "succeeded"
+            job.lease_expires_at = None
+            job.finished_at = end
+            db.session.flush()
+            with self.subTest("detail"):
+                response = self.admin.get(f"/admin/jobs/{job_id}")
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("60,0 с", response.get_data(as_text=True))
+            with self.subTest("journal window"):
+                cutoff = db.session.scalar(db.select(
+                    db.literal_column("timestamptz '2026-11-01 06:00:30+00'") - ERROR_PERIODS["24h"]
+                ))
+                self.assertEqual(end.timestamp() - cutoff.timestamp(), 86400)
+
     def test_worker_contact_and_timing_are_recorded_by_authenticated_requests(self):
         self.assertEqual(self.app.test_client().post("/worker/claim").status_code, 401)
         with self.app.app_context():
@@ -561,6 +597,7 @@ class CRMTests(unittest.TestCase):
             self.assertEqual([event.details["status"] for event in events[1:]], ["in_progress", "closed", "open"])
             self.assertTrue(all(event.user_id == self.admin_id and event.created_at for event in events))
             self.assertEqual(events[0].details, {"customer_id": self.member_id})
+            self.assertGreaterEqual(events[0].created_at, messages[0].created_at)
         audit_page = self.admin.get("/admin/audit?action=crm_ticket_replied").data
         self.assertIn("Ответ на обращение".encode(), audit_page)
         self.assertNotIn(b"Reply from administrator", audit_page)
@@ -601,6 +638,36 @@ class CRMTests(unittest.TestCase):
         with self.app.app_context():
             self.assertEqual(SupportTicket.query.count(), 1)
             self.assertEqual(SupportMessage.query.one().author_id, self.member_id)
+
+    def test_audit_follows_ticket_writes_when_requests_start_in_reverse_order(self):
+        import crm as crm_module
+
+        _, ticket_id = self.create_support_ticket()
+        path = f"/admin/tickets/{ticket_id}"
+        second = self.sign_in("demo-admin")
+        started, proceed = Event(), Event()
+        get_ticket = crm_module.get_ticket
+
+        def delay_first_read(*args, **kwargs):
+            # The request guard already started a transaction to read the administrator.
+            if not started.is_set():
+                started.set()
+                self.assertTrue(proceed.wait(10))
+            return get_ticket(*args, **kwargs)
+
+        with (ThreadPoolExecutor(max_workers=1) as pool,
+              patch.object(crm_module, "get_ticket", side_effect=delay_first_read)):
+            close = pool.submit(self.post_form, path + "/status", second, status="closed")
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertEqual(self.post_form(path + "/status", status="in_progress").status_code, 303)
+            finally:
+                proceed.set()
+            self.assertEqual(close.result(timeout=10).status_code, 303)
+        with self.app.app_context():
+            self.assertEqual(db.session.get(SupportTicket, ticket_id).status, "closed")
+            events = AuditEvent.query.order_by(AuditEvent.created_at.desc(), AuditEvent.id.desc()).all()
+            self.assertEqual([event.details["status"] for event in events], ["closed", "in_progress"])
 
     def test_concurrent_close_and_customer_reply_are_serialized(self):
         import crm as crm_module
@@ -880,6 +947,28 @@ class CRMTests(unittest.TestCase):
         claim = self.worker_post("claim").json
         self.assertEqual((claim["job_id"], claim["attempt"]), (job_id, 1))
         self.assertEqual(self.worker_post("claim").status_code, 204)
+
+    def test_conflicting_html_retry_refreshes_the_job_without_resubmitting(self):
+        job_id = self.submit_job()
+        path = f"/admin/jobs/{job_id}"
+        for _ in range(MAX_ATTEMPTS):
+            claim = self.worker_post("claim").json
+            self.assertEqual(self.worker_post(f"jobs/{job_id}/fail", claim["lease_token"]).status_code, 204)
+        second = self.sign_in("demo-admin")
+        self.assertEqual(self.post_form(path + "/retry").status_code, 303)
+        conflict = self.post_form(path + "/retry", second)
+        self.assertEqual(conflict.status_code, 409)
+        html = conflict.get_data(as_text=True)
+        self.assertIn("Повторить можно только задачу с ошибкой.", html)
+        self.assertIn(f'data-crm-refresh="{path}"', html)
+        self.assertIn('data-refresh-visibility hidden', html)
+        self.assertIn("js/crm-refresh.js", html)
+        self.assertEqual(self.worker_post("claim").status_code, 200)
+        updated = second.get(path).get_data(as_text=True)
+        self.assertIn("Выполняется", updated)
+        self.assertNotIn("Повторить можно только задачу с ошибкой.", updated)
+        with self.app.app_context():
+            self.assertEqual(AuditEvent.query.filter_by(action="crm_job_retried").count(), 1)
 
     def test_expired_final_lease_is_visible_and_retryable(self):
         job_id = self.submit_job()
