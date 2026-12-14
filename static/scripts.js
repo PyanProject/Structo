@@ -244,6 +244,11 @@ function generationMessage(ru, en) {
     return globallang === 'en' ? en : ru;
 }
 
+function artifactSizeErrorMessage() {
+    return generationMessage('Модель превышает лимит 64 МиБ. Попробуйте запросить более простую форму.',
+        'The model exceeds the 64 MiB limit. Try describing a simpler shape.');
+}
+
 function paintGenerationProgress(message = '') {
     document.getElementById('progress-text').textContent = message;
     document.getElementById('progress-container').style.display = message ? 'block' : 'none';
@@ -282,9 +287,13 @@ function renderCurrentGeneration({ active, job }) {
         return;
     }
     paintGenerationProgress();
-    if (previous?.job_id === job?.job_id && previous?.status === job?.status) return;
+    if (previous?.job_id === job?.job_id && previous?.status === job?.status
+        && previous?.error_code === job?.error_code) return;
     if (job?.status === 'failed') {
-        showError(generationMessage('Не удалось создать модель.', 'Generation failed.'));
+        const message = job.error_code === 'artifact_too_large'
+            ? artifactSizeErrorMessage()
+            : generationMessage('Не удалось создать модель.', 'Generation failed.');
+        showError(message);
     } else if (job?.status === 'succeeded') {
         const model = localModelUrl(job.model_url);
         if (model) {
@@ -761,6 +770,9 @@ function setLanguage(lang, persist = true) {
     const t = translations[lang] || translations.ru;
     globallang = lang;
     document.documentElement.lang = lang;
+    if (currentGeneration?.status === 'failed' && currentGeneration.error_code === 'artifact_too_large') {
+        document.getElementById('error-message').textContent = artifactSizeErrorMessage();
+    }
     renderGeneratorStatus();
     console.log("Установлен язык в глобальную переменную: " + globallang);
     

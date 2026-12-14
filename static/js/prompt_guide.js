@@ -5,30 +5,30 @@ const promptGuideTranslationsW = {
     ru: {
         pageTitle: "Structo - Гайд по промптам",
         guideTitle: "Как писать промпты для генерации 3D-моделей",
-        guideDescription: "Этот гайд поможет вам создавать эффективные запросы для генерации 3D-моделей в Structo. Следуйте этим рекомендациям для получения наилучших результатов.",
-        sectionTitle: "Основные параметры",
-        colorParam: "<strong>Цвет:</strong> Укажите цвет объекта",
-        shapeParam: "<strong>Форма:</strong> Опишите форму объекта.",
-        sizeParam: "<strong>Размер:</strong> Укажите размер объекта.",
+        guideDescription: "Опишите один объект одной короткой фразой. Shap-E может обрезать конец длинного промпта.",
+        sectionTitle: "Как составить промпт",
+        objectTip: "<strong>Назовите объект</strong> в начале фразы. Выберите конкретное слово, например «стул» или «кружка».",
+        detailTip: "<strong>Добавьте видимые признаки</strong>, например цвет, форму или отличительную деталь.",
+        translationTip: "<strong>Попробуйте английский промпт</strong>, если автоперевод исказил описание. Например, «ручку» кружки переводчик может понять как предмет для письма.",
         examplesTitle: "Примеры промптов",
-        example1: "Красный самолет длиной 10м",
-        example2: "Двухэтажный дом",
-        example3: "Человек из пластилина",
+        example1: "Красный куб",
+        example2: "Красная керамическая кружка с одной ручкой",
+        example3: "Синий стул с четырьмя ножками и высокой спинкой",
         backButton: "Вернуться на главную",
         version: "alpha v.1.5"
     },
     en: {
         pageTitle: "Structo - Prompt Guide",
         guideTitle: "How to Write Prompts for 3D Model Generation",
-        guideDescription: "This guide will help you create effective prompts for generating 3D models in Structo. Follow these recommendations for the best results.",
-        sectionTitle: "Basic Parameters",
-        colorParam: "<strong>Color:</strong> Specify the object's color.",
-        shapeParam: "<strong>Shape:</strong> Describe the object's shape.",
-        sizeParam: "<strong>Size:</strong> Specify the object's size.",
+        guideDescription: "Describe one object in a short phrase. Shap-E may cut off the end of a long prompt.",
+        sectionTitle: "Writing your prompt",
+        objectTip: "<strong>Name the object</strong> near the start. Use a specific word like ‘chair’ or ‘mug’.",
+        detailTip: "<strong>Add visible features</strong> such as color, shape, or one distinctive part.",
+        translationTip: "<strong>Try an English prompt</strong> if automatic translation changes the meaning. For example, the Russian word for a mug handle can be interpreted as ‘pen’.",
         examplesTitle: "Prompt Examples",
-        example1: "Red airplane length 10m",
-        example2: "Two-story house",
-        example3: "Man from plasticine",
+        example1: "a red cube",
+        example2: "a red ceramic mug with one loop handle",
+        example3: "a blue chair with four legs and a tall back",
         backButton: "Back to Main Page",
         version: "alpha v.1.5"
     }
@@ -42,6 +42,7 @@ function setLanguage(lang, persist = true) {
     
     // Update page title
     document.title = t.pageTitle;
+    document.documentElement.lang = lang;
     
     // Update main content
     document.getElementById('guide-title').textContent = t.guideTitle;
@@ -54,9 +55,9 @@ function setLanguage(lang, persist = true) {
     
     // Update feature list
     const featureItems = document.querySelectorAll('.feature-text');
-    if (featureItems.length >= 1) featureItems[0].innerHTML = t.colorParam;
-    if (featureItems.length >= 2) featureItems[1].innerHTML = t.shapeParam;
-    if (featureItems.length >= 3) featureItems[2].innerHTML = t.sizeParam;
+    if (featureItems.length >= 1) featureItems[0].innerHTML = t.objectTip;
+    if (featureItems.length >= 2) featureItems[1].innerHTML = t.detailTip;
+    if (featureItems.length >= 3) featureItems[2].innerHTML = t.translationTip;
     
     // Update examples
     const exampleTexts = document.querySelectorAll('.example-text');

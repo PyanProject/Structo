@@ -2,18 +2,17 @@
 
 import argparse
 from contextlib import nullcontext
-from io import TextIOBase
 import json
 import os
 from pathlib import Path
-import tempfile
 from threading import Event, Thread
 from time import perf_counter
 
-import numpy as np
 import psutil
 import torch
-from generation_artifacts import InvalidOBJ, OBJTooLarge
+from generation_artifacts import MAX_OBJ_BYTES, OBJTooLarge
+from generation_defaults import DEFAULT_KARRAS_STEPS, DEFAULT_SEED
+from generation_export import save_obj
 from generation_process import GPU_JOB_NAME, GPUSlotBusy, WindowsJob, gpu_slot
 from shap_e.diffusion.gaussian_diffusion import diffusion_from_config
 from shap_e.diffusion.sample import sample_latents
@@ -53,49 +52,7 @@ def decode_mesh(latent, device):
     return decode_latent_mesh(transmitter, latent).tri_mesh()
 
 
-class BoundedOBJWriter(TextIOBase):
-    def __init__(self, stream, limit):
-        self.stream = stream
-        self.remaining = limit
-
-    def write(self, text):
-        if not text.isascii():
-            raise InvalidOBJ("Non-ASCII OBJ output.")
-        size = len(text)
-        if size > self.remaining:
-            raise OBJTooLarge("OBJ size exceeds 64 MiB.")
-        self.remaining -= size
-        return self.stream.write(text)
-
-
-def save_obj(mesh, target, *, max_obj_bytes=None):
-    verts = mesh.verts
-    faces = mesh.faces
-    if (
-        not len(verts)
-        or not len(faces)
-        or not np.isfinite(verts).all()
-        or not np.ptp(verts, axis=0).max() > 0
-        or faces.min() < 0
-        or faces.max() >= len(verts)
-    ):
-        raise InvalidOBJ("Shap-E did not produce a valid mesh")
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", newline="\n" if max_obj_bytes is not None else None,
-        dir=target.parent, suffix=".tmp", delete=False,
-    ) as stream:
-        staged = Path(stream.name)
-        try:
-            mesh.write_obj(stream if max_obj_bytes is None else BoundedOBJWriter(stream, max_obj_bytes))
-            stream.close()
-            staged.replace(target)
-        finally:
-            stream.close()
-            staged.unlink(missing_ok=True)
-    return len(verts), len(faces)
-
-
-def run_generation(prompt, steps, seed, target, device, *, max_obj_bytes=None):
+def run_generation(prompt, steps, seed, target, device, *, max_obj_bytes=MAX_OBJ_BYTES):
     process = psutil.Process()
     peak_rss = process.memory_info().rss
     start_rss = peak_rss
@@ -147,8 +104,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("prompt")
     parser.add_argument("--name", default="shap-e", help="OBJ basename, without extension")
-    parser.add_argument("--steps", type=int, default=8)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--steps", type=int, default=DEFAULT_KARRAS_STEPS,
+                        help="Karras sampling steps (default: %(default)s)")
+    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--repeat", type=int, default=1, help="Generate once per consecutive seed")
     args = parser.parse_args()
     if not args.prompt.strip() or len(args.prompt) > 500 or args.steps < 2 or args.repeat < 1:
@@ -160,6 +118,8 @@ def main():
             generate_cli(args, parser)
     except GPUSlotBusy:
         parser.error("A generation worker or Shap-E CLI already holds the GPU slot.")
+    except OBJTooLarge as error:
+        parser.error(str(error))
 
 
 def generate_cli(args, parser):

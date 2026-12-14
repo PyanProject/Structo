@@ -55,7 +55,8 @@
 {%- endmacro %}
 
 {% macro error_label(code) -%}
-    {{ {'lease_expired': 'Истекло время захвата', 'worker_failed': 'Сбой GPU-воркера'}.get(code, 'Ошибка генерации') }}
+    {{ {'lease_expired': 'Истекло время захвата', 'worker_failed': 'Сбой GPU-воркера',
+         'artifact_too_large': 'Превышен размер OBJ'}.get(code, 'Ошибка генерации') }}
 {%- endmacro %}
 
 {% macro error_badge(code) -%}

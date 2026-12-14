@@ -25,7 +25,7 @@ from werkzeug.serving import WSGIRequestHandler
 
 import generation_queue as queue
 from crm import crm
-from generation_artifacts import MAX_OBJ_BYTES, validate_obj
+from generation_artifacts import ARTIFACT_TOO_LARGE, MAX_OBJ_BYTES, WORKER_FAILURE_CODE_HEADER, validate_obj
 from translator import TranslationUnavailable, translate_prompt
 from model_converter import ModelConverter
 from structo_db import ArtifactNamespace, AuditEvent, DownloadedFile, GenerationJob, User, db, postgres_url
@@ -549,6 +549,8 @@ def generation_state(job):
             filename=filename, model_url=url_for("serve_model", filename=filename),
             download_url=url_for("download_model", filename=filename),
         )
+    elif job.state == "failed" and job.last_error == ARTIFACT_TOO_LARGE:
+        result["error_code"] = ARTIFACT_TOO_LARGE
     return result
 
 
@@ -594,7 +596,10 @@ def worker_fail(job_id):
     job = worker_attempt(job_id)
     now = queue.database_time()
     require_live_attempt(job, now)
-    queue.retry_or_fail(job, now)
+    reason = request.headers.get(WORKER_FAILURE_CODE_HEADER)
+    if reason is not None and reason != ARTIFACT_TOO_LARGE:
+        abort(400, description="Unsupported worker failure code.")
+    queue.retry_or_fail(job, now, reason or queue.WORKER_FAILED)
     queue.record_worker_contact(now)
     db.session.commit()
     return "", 204

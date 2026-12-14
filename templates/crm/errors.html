@@ -8,6 +8,7 @@
             <select id="code" name="code">
                 <option value="">Все ошибки</option>
                 <option value="worker_failed"{% if filters.code == 'worker_failed' %} selected{% endif %}>{{ error_label('worker_failed') }}</option>
+                <option value="artifact_too_large"{% if filters.code == 'artifact_too_large' %} selected{% endif %}>{{ error_label('artifact_too_large') }}</option>
                 <option value="lease_expired"{% if filters.code == 'lease_expired' %} selected{% endif %}>{{ error_label('lease_expired') }}</option>
             </select>
         </div>

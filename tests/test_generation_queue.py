@@ -15,6 +15,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
+import numpy as np
 from alembic import command
 from alembic.config import Config
 from sqlalchemy import create_engine, inspect, text
@@ -24,7 +25,8 @@ from werkzeug.exceptions import HTTPException
 from werkzeug.security import generate_password_hash
 from werkzeug.serving import make_server
 
-from generation_artifacts import MAX_OBJ_BYTES, validate_obj
+from generation_artifacts import ARTIFACT_TOO_LARGE, MAX_OBJ_BYTES, WORKER_FAILURE_CODE_HEADER, validate_obj
+from generation_export import save_obj
 from generation_queue import MAX_ATTEMPTS, filename
 from generation_worker import WorkerAPI, poll
 from structo_db import ArtifactNamespace, AuditEvent, GenerationError, GenerationJob, User, WorkerHeartbeat, db, postgres_url
@@ -130,12 +132,14 @@ class GenerationQueueTests(unittest.TestCase):
         self.assertEqual(response.json["status"], "queued")
         return response.json
 
-    def worker_post(self, action, job=None, **kwargs):
+    def worker_post(self, action, job=None, *, failure_code=None, **kwargs):
         headers = {"Authorization": f"Bearer {self.worker_token}"}
         path = "/worker/claim"
         if job is not None:
             headers["X-Structo-Lease"] = job["lease_token"]
             path = f"/worker/jobs/{job['job_id']}/{action}"
+        if failure_code is not None:
+            headers[WORKER_FAILURE_CODE_HEADER] = failure_code
         return self.app.test_client().post(path, headers=headers, **kwargs)
 
     def expire(self, job):
@@ -257,6 +261,82 @@ class GenerationQueueTests(unittest.TestCase):
         journal = admin.get("/admin/errors", query_string={"job": job_id, "code": "worker_failed"})
         self.assertEqual(journal.status_code, 200)
         self.assertEqual(journal.data.count(f'href="{detail_url}"'.encode()), MAX_ATTEMPTS)
+
+    def test_http_413_records_terminal_size_failure_and_allows_manual_retry(self):
+        runner = self.app.test_cli_runner()
+        bootstrap = runner.invoke(args=["bootstrap-admin", "--username", "demo-admin",
+                                        "--email", "demo-admin@example.invalid"],
+                                  input=f"{self.password}\n{self.password}\n")
+        self.assertEqual(bootstrap.exit_code, 0)
+        admin = self.sign_in("demo-admin")
+        job = self.submit()
+        job_id = job["job_id"]
+        detail_url = f"/admin/jobs/{job_id}"
+        worker = WorkerAPI(self.start_loopback_server().server_port, self.worker_token)
+
+        def fake_shap_e(prompt, steps, seed, target, device):
+            target.write_bytes(OBJ)
+
+        with (
+            TemporaryDirectory() as staging, patch.object(self.module, "MAX_OBJ_BYTES", len(OBJ) - 1),
+            redirect_stdout(StringIO()), redirect_stderr(StringIO()) as log,
+        ):
+            self.assertEqual(poll(worker, fake_shap_e, "fake", staging, once=True), 1)
+            self.assertIn("Result delivery was rejected (artifact_too_large).", log.getvalue())
+            self.assertEqual(list(Path(staging).iterdir()), [])
+
+        progress = self.owner.get(job["status_url"]).json
+        self.assertEqual((progress["status"], progress["attempts"], progress["error_code"]),
+                         ("failed", 1, ARTIFACT_TOO_LARGE))
+        self.assertNotIn("download_url", progress)
+        self.assertEqual(self.owner.get("/generation_current").json, {"active": False, "job": progress})
+        self.assertEqual(self.worker_post("claim").status_code, 204)
+        self.assertEqual(self.owner.get(f"/models/{filename(UUID(job_id))}").status_code, 404)
+        self.assertEqual(list(self.app.config["ARTIFACT_ROOT"].rglob("*.*")), [])
+        with self.app.app_context():
+            row = db.session.get(GenerationJob, UUID(job_id))
+            self.assertIsNone(row.lease_token)
+            self.assertIsNone(row.lease_expires_at)
+            self.assertEqual(row.finished_at, row.last_error_at)
+            errors = GenerationError.query.filter_by(job_id=row.id).all()
+            self.assertEqual([(error.code, error.occurred_at) for error in errors],
+                             [(ARTIFACT_TOO_LARGE, row.finished_at)])
+
+        self.assertIn("Размер OBJ превысил 64 МиБ.".encode(), admin.get(detail_url).data)
+        journal = admin.get("/admin/errors", query_string={"job": job_id, "code": ARTIFACT_TOO_LARGE})
+        self.assertEqual(journal.status_code, 200)
+        self.assertIn(b'value="artifact_too_large" selected', journal.data)
+        self.assertIn('data-code="artifact_too_large">Превышен размер OBJ'.encode(), journal.data)
+        self.assertEqual(journal.data.count(f'href="{detail_url}"'.encode()), 1)
+        general = admin.get("/admin/errors", query_string={"job": job_id, "code": "worker_failed"})
+        self.assertNotIn(f'href="{detail_url}"'.encode(), general.data)
+
+        new_job = self.submit()
+        claim = self.worker_post("claim").json
+        self.assertEqual(claim["job_id"], new_job["job_id"])
+        self.assertEqual(self.complete(claim).status_code, 204)
+        response = admin.post(detail_url + "/retry", data={"csrf_token": admin.get_cookie("structo_csrf").value})
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(self.owner.get(job["status_url"]).json["status"], "queued")
+        self.assertNotIn("error_code", self.owner.get(job["status_url"]).json)
+        claim = self.worker_post("claim").json
+        self.assertEqual((claim["job_id"], claim["attempt"]), (job_id, 1))
+        self.assertEqual(self.complete(claim).status_code, 204)
+        self.assertEqual(self.owner.get(job["status_url"]).json["status"], "succeeded")
+        with self.app.app_context():
+            self.assertEqual(GenerationError.query.filter_by(job_id=UUID(job_id)).count(), 1)
+
+    def test_failure_reason_requires_allowlisted_code_and_live_lease(self):
+        job = self.submit()
+        claim = self.worker_post("claim").json
+        for reason in ("", "arbitrary_error", "lease_expired", "worker_failed"):
+            with self.subTest(reason=reason):
+                self.assertEqual(self.worker_post("fail", claim, failure_code=reason).status_code, 400)
+        self.assertEqual(self.owner.get(job["status_url"]).json["status"], "running")
+        self.expire(claim)
+        self.assertEqual(self.worker_post("fail", claim, failure_code=ARTIFACT_TOO_LARGE).status_code, 409)
+        with self.app.app_context():
+            self.assertEqual(GenerationError.query.filter_by(job_id=UUID(job["job_id"])).count(), 0)
 
     def test_concurrent_claim_assigns_only_one_job(self):
         first = self.submit()
@@ -721,12 +801,16 @@ class GenerationQueueTests(unittest.TestCase):
         server = self.start_loopback_server()
         origin = f"http://127.0.0.1:{server.server_port}"
         release = Event()
+        colored_obj = b"v 0 0 0 1 0 0\nv 1 0 0 0 0.5 0\nv 0 1 0 0 0 1\nf 1 2 3\n"
 
         def fake_shap_e(prompt, steps, seed, target, device):
-            self.assertEqual((prompt, steps, seed, device), ("synthetic blue cube", 8, 42, "fake"))
+            self.assertEqual((prompt, steps, seed, device), ("synthetic blue cube", 24, 42, "fake"))
             if not release.wait(30):
                 raise TimeoutError("Browser did not release the explicit fake worker.")
-            target.write_bytes(OBJ)
+            mesh = SimpleNamespace(verts=np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32),
+                                   faces=np.array([[0, 1, 2]]), has_vertex_colors=lambda: True,
+                                   vertex_channels={"R": [1, 0, 0], "G": [0, 0.5, 0], "B": [0, 0, 1]})
+            save_obj(mesh, target)
 
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"))
@@ -794,7 +878,7 @@ class GenerationQueueTests(unittest.TestCase):
                 page.locator("#refresh-button").click()
             expect(page.locator("#model-load-status")).to_have_text("Модель готова.")
             with self.owner.get(result["download_url"]) as response:
-                self.assertEqual(response.data, OBJ)
+                self.assertEqual(response.data, colored_obj)
                 self.assertIn("attachment", response.headers["Content-Disposition"])
             page.locator("#download-button").click()
             expect(page.locator('#formats-container input[value="obj"]')).to_be_focused()

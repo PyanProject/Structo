@@ -9,6 +9,8 @@ MAX_COORDINATE = 3.402823466e38  # Three.js stores geometry in Float32Array.
 OBJ_NUMBER = re.compile(rb"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 OBJ_TOO_LARGE_EXIT = 3
 INVALID_OBJ_EXIT = 4
+ARTIFACT_TOO_LARGE = "artifact_too_large"
+WORKER_FAILURE_CODE_HEADER = "X-Structo-Failure-Code"
 
 
 class OBJTooLarge(ValueError):

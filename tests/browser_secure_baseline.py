@@ -92,6 +92,29 @@ class BrowserSecureBaselineTests(unittest.TestCase):
         self.page.locator('button[data-action="account-language-en"]').click()
         expect(self.page.locator(".account-title")).to_have_text("My Account")
 
+    def test_prompt_guide_preserves_advice_when_switching_language(self):
+        self.page.set_viewport_size({"width": 375, "height": 740})
+        with self.page.expect_response(lambda response: response.url == self.origin + "/set_language"
+                                       and response.request.method == "GET"):
+            self.page.goto(self.origin + "/prompt_guide")
+        description = self.page.locator("#guide-description")
+        advice = self.page.locator(".feature-text").last
+        examples = self.page.locator(".example-text")
+        expect(description).to_contain_text("одной короткой фразой")
+        expect(advice).to_contain_text("Попробуйте английский промпт")
+        expect(examples.nth(1)).to_have_text("Красная керамическая кружка с одной ручкой")
+
+        with self.page.expect_response(lambda response: response.url == self.origin + "/set_language"
+                                       and response.request.method == "POST") as switched:
+            self.page.get_by_role("button", name="EN", exact=True).click()
+        self.assertEqual(switched.value.status, 200)
+        expect(description).to_contain_text("short phrase")
+        expect(examples.nth(1)).to_have_text("a red ceramic mug with one loop handle")
+        self.page.reload()
+        expect(self.page.locator("html")).to_have_attribute("lang", "en")
+        expect(advice).to_contain_text("Try an English prompt")
+        self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth === innerWidth"))
+
     def test_user_action_links_keep_text_contrast_in_interactive_states(self):
         self.page.goto(self.origin + "/generate")
         self.page.locator("#account-link").click()

@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from generation_artifacts import MAX_OBJ_BYTES, validate_obj
+from generation_artifacts import ARTIFACT_TOO_LARGE, MAX_OBJ_BYTES, validate_obj
 from generation_process import GPUSlotBusy, WindowsJob, gpu_slot, run_contained
 from generation_worker import ATTEMPT_PREFIX, clean_staging, process, recover_staging
 
@@ -59,14 +59,14 @@ class FakeWorkerValidationTests(unittest.TestCase):
             def __init__(self):
                 self.requests = []
 
-            def post(self, path, lease, content):
-                self.requests.append((path, lease, content))
+            def post(self, path, lease, content, *, failure_code=None):
+                self.requests.append((path, lease, content, failure_code))
                 return 204, b""
 
-        for label, payload in (
-            ("invalid geometry", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n"),
-            ("collinear face", b"v 0 0 0\nv 1 1 1\nv 2 2 2\nf 1 2 3\n"),
-            ("oversized valid mesh", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n".ljust(65)),
+        for label, payload, expected_code in (
+            ("invalid geometry", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n", None),
+            ("collinear face", b"v 0 0 0\nv 1 1 1\nv 2 2 2\nf 1 2 3\n", None),
+            ("oversized valid mesh", OBJ.ljust(65), ARTIFACT_TOO_LARGE),
         ):
             with self.subTest(label=label), TemporaryDirectory() as staging:
                 api = FakeAPI()
@@ -81,7 +81,7 @@ class FakeWorkerValidationTests(unittest.TestCase):
                 ):
                     self.assertFalse(process(api, job, fake_shap_e, "fake", staging))
                 self.assertEqual(api.requests, [
-                    (f"/worker/jobs/{job['job_id']}/fail", job["lease_token"], None),
+                    (f"/worker/jobs/{job['job_id']}/fail", job["lease_token"], None, expected_code),
                 ])
 
     def test_artifact_at_new_limit_and_one_byte_over(self):
@@ -107,12 +107,13 @@ class FakeWorkerValidationTests(unittest.TestCase):
             TemporaryDirectory() as staging,
             patch("generation_worker.run_contained", side_effect=TimeoutError) as runner,
             patch("generation_worker.report", return_value=204) as report,
-            redirect_stderr(StringIO()),
+            redirect_stderr(StringIO()) as log,
         ):
             api = object()
             self.assertFalse(process(api, job, None, None, staging))
             runner.assert_called_once()
             report.assert_called_once_with(api, f"/worker/jobs/{job['job_id']}/fail", job["lease_token"])
+            self.assertEqual(log.getvalue().strip(), "Generation attempt failed (worker_failed).")
             self.assertEqual(list(Path(staging).iterdir()), [])
 
     def test_unconfirmed_process_exit_preserves_staging(self):
@@ -175,10 +176,15 @@ class FakeWorkerValidationTests(unittest.TestCase):
             self.assertTrue(lost.rejected.is_set())
             raise TimeoutError
 
-        with TemporaryDirectory() as staging, patch("generation_worker.run_contained", side_effect=cancel) as runner:
+        with (
+            TemporaryDirectory() as staging,
+            patch("generation_worker.run_contained", side_effect=cancel) as runner,
+            redirect_stderr(StringIO()) as log,
+        ):
             self.assertFalse(process(FakeAPI(), job, None, None, staging))
             runner.assert_called_once()
             self.assertEqual(requests, ["heartbeat"])
+            self.assertEqual(log.getvalue().strip(), "Generation attempt cancelled (lease lost).")
             self.assertEqual(list(Path(staging).iterdir()), [])
 
 
@@ -333,10 +339,11 @@ sys.exit(worker.main())
 import sys
 from types import SimpleNamespace
 sys.path.insert(0, sys.argv[1])
-from generation_artifacts import InvalidOBJ, OBJTooLarge
+from generation_artifacts import InvalidOBJ, MAX_OBJ_BYTES, OBJTooLarge
 from generation_worker import generation_child
 
-def reject(*args, **kwargs):
+def reject(prompt, steps, seed, target, device, *, max_obj_bytes):
+    assert (prompt, steps, seed, device, max_obj_bytes) == ("synthetic blue cube", 24, 42, "cuda:0", MAX_OBJ_BYTES)
     raise {"invalid": InvalidOBJ, "oversized": OBJTooLarge}[sys.argv[3]]("Synthetic OBJ rejection")
 
 torch = SimpleNamespace(device=str, empty=lambda *args, **kwargs: None,
@@ -361,8 +368,11 @@ sys.exit(generation_child(sys.argv[2]))
                 api = object()
                 self.assertFalse(process(api, job, None, None, staging))
                 self.assertIn(f"Generation attempt failed ({reason}).", log.getvalue())
-                report.assert_called_once_with(api, f"/worker/jobs/{job['job_id']}/fail", job["lease_token"])
+                options = {"failure_code": ARTIFACT_TOO_LARGE} if scenario == "oversized" else {}
+                report.assert_called_once_with(api, f"/worker/jobs/{job['job_id']}/fail", job["lease_token"], **options)
                 self.assertEqual(list(Path(staging).iterdir()), [])
+                with WindowsJob(job_name) as released:
+                    self.assertEqual(list(released.process_ids()), [])
 
     def test_timeout_stops_descendant_before_next_attempt(self):
         script = """

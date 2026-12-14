@@ -14,8 +14,10 @@ from threading import Event, Thread
 from time import monotonic, sleep
 
 from generation_artifacts import (
-    INVALID_OBJ_EXIT, MAX_OBJ_BYTES, OBJ_TOO_LARGE_EXIT, InvalidOBJ, OBJTooLarge, validate_obj,
+    ARTIFACT_TOO_LARGE, INVALID_OBJ_EXIT, MAX_OBJ_BYTES, OBJ_TOO_LARGE_EXIT,
+    WORKER_FAILURE_CODE_HEADER, InvalidOBJ, OBJTooLarge, validate_obj,
 )
+from generation_defaults import DEFAULT_KARRAS_STEPS, DEFAULT_SEED
 from generation_process import GPU_JOB_NAME, GPUSlotBusy, WindowsJob, gpu_slot, run_contained
 
 
@@ -68,10 +70,12 @@ class WorkerAPI:
         self.port = port
         self.token = token
 
-    def post(self, path, lease=None, content=None):
+    def post(self, path, lease=None, content=None, *, failure_code=None):
         headers = {"Authorization": f"Bearer {self.token}"}
         if lease is not None:
             headers["X-Structo-Lease"] = lease
+        if failure_code is not None:
+            headers[WORKER_FAILURE_CODE_HEADER] = failure_code
         if content is not None:
             headers["Content-Type"] = "model/obj"
             headers["Content-Length"] = str(content.stat().st_size)
@@ -101,10 +105,11 @@ def heartbeat(api, path, lease, seconds, stopped, lost):
             lost.expires_at = started + seconds
 
 
-def report(api, path, lease, content=None):
+def report(api, path, lease, content=None, *, failure_code=None):
+    options = {"failure_code": failure_code} if failure_code is not None else {}
     for attempt in range(3):
         try:
-            status, _ = api.post(path, lease, content)
+            status, _ = api.post(path, lease, content, **options)
             if status < 500:
                 return status
         except (OSError, HTTPException):
@@ -112,6 +117,12 @@ def report(api, path, lease, content=None):
         if attempt < 2:
             sleep(1)
     return 503
+
+
+def report_failure(api, path, lease, reason):
+    if reason == ARTIFACT_TOO_LARGE:
+        return report(api, path + "/fail", lease, failure_code=reason)
+    return report(api, path + "/fail", lease)
 
 
 def process(api, job, run_generation, device, staging_root, *, claim_started=None):
@@ -140,26 +151,28 @@ def process(api, job, run_generation, device, staging_root, *, claim_started=Non
                         staging.pop_all()
                         raise
                 else:
-                    run_generation(job["prompt"], 8, 42, target, device)
+                    run_generation(job["prompt"], DEFAULT_KARRAS_STEPS, DEFAULT_SEED, target, device)
                 if target.stat().st_size > MAX_OBJ_BYTES:
                     raise OBJTooLarge("OBJ size exceeds 64 MiB.")
                 with target.open("rb") as stream:
                     validate_obj(stream)
             except Exception as error:
-                reason = "artifact_too_large" if isinstance(error, OBJTooLarge) else (
+                reason = ARTIFACT_TOO_LARGE if isinstance(error, OBJTooLarge) else (
                     "invalid_obj" if isinstance(error, ValueError) else "worker_failed"
                 )
-                print(f"Generation attempt failed ({reason}).", file=sys.stderr, flush=True)
+                message = ("Generation attempt cancelled (lease lost)." if lost.is_set()
+                           else f"Generation attempt failed ({reason}).")
+                print(message, file=sys.stderr, flush=True)
                 if not lost.is_set():
-                    report(api, path + "/fail", lease)
+                    report_failure(api, path, lease, reason)
                 return False
             if lost.is_set():
                 return False
             status = report(api, path + "/complete", lease, target)
             if status in {400, 413}:
-                reason = "artifact_too_large" if status == 413 else "invalid_obj"
+                reason = ARTIFACT_TOO_LARGE if status == 413 else "invalid_obj"
                 print(f"Result delivery was rejected ({reason}).", file=sys.stderr, flush=True)
-                report(api, path + "/fail", lease)
+                report_failure(api, path, lease, reason)
             return status == 204
     finally:
         stopped.set()
@@ -242,7 +255,8 @@ def generation_child(target):
                    "transmitter.pt", "transmitter_config.yaml", "ViT-L-14.pt")
         return 0 if all((CACHE / name).is_file() for name in weights) else 1
     try:
-        run_generation(json.loads(payload), 8, 42, Path(target), device, max_obj_bytes=MAX_OBJ_BYTES)
+        run_generation(json.loads(payload), DEFAULT_KARRAS_STEPS, DEFAULT_SEED, Path(target), device,
+                       max_obj_bytes=MAX_OBJ_BYTES)
     except OBJTooLarge:
         return OBJ_TOO_LARGE_EXIT
     except InvalidOBJ:

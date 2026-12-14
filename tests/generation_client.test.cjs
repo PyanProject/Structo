@@ -104,6 +104,51 @@ test('an older response cannot overwrite the latest generation state', async () 
     assert.equal(sandbox.document.getElementById('generate-button').disabled, true);
 });
 
+test('a terminal size rejection explains the limit and unlocks the form in both languages', () => {
+    for (const [language, message] of [
+        ['ru', 'Модель превышает лимит 64 МиБ. Попробуйте запросить более простую форму.'],
+        ['en', 'The model exceeds the 64 MiB limit. Try describing a simpler shape.'],
+    ]) {
+        const sandbox = client();
+        sandbox.document.documentElement = {};
+        sandbox.document.querySelector = () => null;
+        sandbox.document.getElementById('generator-status').dataset = {};
+        sandbox.document.getElementById('account-link').dataset = { authenticated: 'true' };
+        sandbox.language = language;
+        vm.runInContext('globallang = language === "ru" ? "en" : "ru"; trackGenerations = true;', sandbox);
+        sandbox.renderCurrentGeneration(jobState('running', { attempts: 1 }));
+        sandbox.renderCurrentGeneration(jobState('failed', { attempts: 1, error_code: 'artifact_too_large' }));
+        sandbox.setLanguage(language, false);
+        const element = id => sandbox.document.getElementById(id);
+        assert.equal(element('error-message').textContent, message);
+        assert.equal(element('error-message').style.display, 'block');
+        assert.equal(element('progress-container').style.display, 'none');
+        assert.equal(element('download-button').style.display, 'none');
+        assert.equal(element('generate-button').disabled, false);
+        assert.equal(element('search-input').disabled, false);
+    }
+});
+
+const genericFailure = { attempts: 3 };
+const sizeFailure = { attempts: 1, error_code: 'artifact_too_large' };
+const genericMessage = 'Generation failed.';
+const sizeMessage = 'The model exceeds the 64 MiB limit. Try describing a simpler shape.';
+
+for (const [transition, first, firstMessage, second, secondMessage] of [
+    ['worker_failed → artifact_too_large', genericFailure, genericMessage, sizeFailure, sizeMessage],
+    ['artifact_too_large → worker_failed', sizeFailure, sizeMessage, genericFailure, genericMessage],
+]) {
+    test(`updates the failure message after a missed manual retry: ${transition}`, () => {
+        const sandbox = client();
+        const error = sandbox.document.getElementById('error-message');
+        sandbox.renderCurrentGeneration(jobState('failed', first));
+        assert.equal(error.textContent, firstMessage);
+        sandbox.renderCurrentGeneration(jobState('failed', second));
+        assert.equal(error.textContent, secondMessage);
+        assert.equal(error.style.display, 'block');
+    });
+}
+
 test('download notices time out only while current and leave errors visible', () => {
     const callbacks = [];
     const cleared = [];

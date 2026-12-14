@@ -5,6 +5,7 @@ from uuid import uuid4
 from sqlalchemy import case, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from generation_artifacts import ARTIFACT_TOO_LARGE
 from structo_db import GenerationError, GenerationJob as Job, User, WorkerHeartbeat, db
 
 
@@ -120,14 +121,15 @@ def live(job, now):
     return job is not None and job.state == "running" and job.lease_expires_at > now
 
 
-def retry_or_fail(job, now):
-    job.state = "failed" if job.attempts == MAX_ATTEMPTS else "queued"
+def retry_or_fail(job, now, reason=WORKER_FAILED):
+    terminal = reason == ARTIFACT_TOO_LARGE or job.attempts == MAX_ATTEMPTS
+    job.state = "failed" if terminal else "queued"
     job.finished_at = now if job.state == "failed" else None
     job.lease_token = None
     job.lease_expires_at = None
-    job.last_error = WORKER_FAILED
+    job.last_error = reason
     job.last_error_at = now
-    db.session.add(GenerationError(job_id=job.id, code=WORKER_FAILED, occurred_at=now))
+    db.session.add(GenerationError(job_id=job.id, code=reason, occurred_at=now))
 
 
 def filename(job_id):
