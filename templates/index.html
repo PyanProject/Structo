@@ -22,6 +22,8 @@
             --transition-slow: 0.8s cubic-bezier(0.16, 1, 0.3, 1);
             --transition-medium: 0.5s cubic-bezier(0.16, 1, 0.3, 1);
             --transition-fast: 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+            --container-gutter: 2rem;
+            scroll-padding-top: var(--header-height, 7rem);
         }
 
         * {
@@ -35,7 +37,7 @@
             font-family:  sans-serif;
             color: var(--text-color);
             background-color: var(--dark-bg);
-            overflow-x: hidden;
+            overflow-wrap: anywhere;
             line-height: 1.6;
             transition: background-color 0.8s ease;
         }
@@ -48,7 +50,7 @@
             width: 100%;
             max-width: 1440px;
             margin: 0 auto;
-            padding: 0 2rem;
+            padding: 0 var(--container-gutter);
         }
 
         /* Header styles */
@@ -416,6 +418,7 @@
         }
 
         .feature-icon {
+            flex: 0 0 48px;
             display: flex;
             align-items: center;
             justify-content: center;
@@ -441,7 +444,7 @@
 
         .about-image {
             opacity: 0;
-            transform: translateX(30px);
+            transform: translateX(min(30px, var(--container-gutter)));
             animation: slide-in 1s forwards 0.6s;
             position: relative;
         }
@@ -658,7 +661,7 @@
 
         .demo-video {
             opacity: 0;
-            transform: translateX(30px);
+            transform: translateX(min(30px, var(--container-gutter)));
         }
 
         .demo-video.visible {
@@ -1403,6 +1406,54 @@
             opacity: 1;
             transform: translateX(0);
         }
+
+        @media (max-width: 768px) {
+            :root {
+                --container-gutter: 1rem;
+            }
+
+            .top-header {
+                position: sticky;
+                flex-direction: column;
+                align-items: stretch;
+                padding: .5rem 1rem .75rem;
+            }
+
+            #header-logo-container {
+                height: 2rem;
+                margin-left: 0;
+            }
+
+            #header-logo-container .loader-logo-static {
+                top: 0 !important;
+                left: 0 !important;
+            }
+
+            .nav-buttons {
+                flex-wrap: wrap;
+            }
+
+            .nav-buttons button {
+                min-height: 44px;
+            }
+
+            .hero {
+                min-height: 65vh;
+                padding: 4rem 0;
+            }
+
+            .hero-buttons, .cta-buttons {
+                flex-wrap: wrap;
+            }
+
+            .section, .cta-section {
+                padding-block: 4rem;
+            }
+
+            .about-text, .about-image, .demo-text, .demo-video, #about-title {
+                transform: none;
+            }
+        }
     </style>
     <script src="{{ url_for('static', filename='js/structo.js') }}"></script>
 </head>
@@ -1997,7 +2048,19 @@
         }
 
         // Функция для управления прелоадером и анимацией логотипа
+        function scrollToSection(section) {
+            const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+            section.scrollIntoView({ behavior: reduceMotion ? 'instant' : 'smooth' });
+        }
+
         window.addEventListener('load', function() {
+            const header = document.querySelector('.top-header');
+            const updateScrollPadding = () => {
+                document.documentElement.style.setProperty('--header-height', `${header.offsetHeight + 8}px`);
+            };
+            const headerObserver = new ResizeObserver(updateScrollPadding);
+            headerObserver.observe(header);
+            updateScrollPadding();
             const loaderLogo = document.getElementById('loader-logo');
             const headerLogoContainer = document.getElementById('header-logo-container');
             const preloader = document.getElementById('preloader');
@@ -2082,11 +2145,7 @@
                     if (targetId === '#') return;
                     
                     const targetElement = document.querySelector(targetId);
-                    if (targetElement) {
-                        targetElement.scrollIntoView({
-                            behavior: 'smooth'
-                        });
-                    }
+                    if (targetElement) scrollToSection(targetElement);
                 });
             });
             
@@ -2162,15 +2221,15 @@
         
         // Прокрутка к секциям по нажатию на кнопки навигации
         document.getElementById('about-nav').addEventListener('click', () => {
-            document.getElementById('about').scrollIntoView({behavior: 'smooth'});
+            scrollToSection(document.getElementById('about'));
         });
         
         document.getElementById('features-nav').addEventListener('click', () => {
-            document.getElementById('features').scrollIntoView({behavior: 'smooth'});
+            scrollToSection(document.getElementById('features'));
         });
         
         document.getElementById('learn-more').addEventListener('click', () => {
-            document.getElementById('about').scrollIntoView({behavior: 'smooth'});
+            scrollToSection(document.getElementById('about'));
         });
         
         // Функция для анимации элементов при скролле

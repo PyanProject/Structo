@@ -114,6 +114,333 @@ class CRMTests(unittest.TestCase):
         self.assertEqual(response.status_code, 202)
         return response.json["job_id"]
 
+    def test_notification_counts_and_persistent_per_admin_read_position(self):
+        counts = "/admin/notifications"
+        self.assertEqual(self.app.test_client().get(counts).status_code, 302)
+        self.assertEqual(self.member.get(counts).status_code, 403)
+        self.assertEqual(self.admin.get(counts).json, {"tickets": 0, "jobs": 0})
+
+        with self.app.app_context():
+            db.session.add(User(username="second-admin", email="second@example.invalid", role="admin",
+                                password=generate_password_hash(self.password, method="pbkdf2:sha256:1000")))
+            db.session.commit()
+        second_admin = self.sign_in("second-admin")
+        self.assertEqual(self.post_form(f"{self.user_path}/tickets", subject="Admin opening",
+                                       body="Admin body").status_code, 303)
+        self.assertEqual(self.admin.get(counts).json["tickets"], 0)
+        created = self.post_form("/account/support", client=self.member, subject="Client opening", body="First")
+        ticket_id = int(created.headers["Location"].rsplit("/", 1)[1])
+        path = f"/admin/tickets/{ticket_id}"
+        read = path + "/read"
+        self.assertEqual(self.admin.get(path).status_code, 200)
+        self.assertEqual(self.admin.get(counts).json["tickets"], 1)
+        self.assertEqual(self.admin.post(read, data={"message_id": 0}).status_code, 403)
+        self.assertEqual(self.post_form(read, client=self.member, message_id=0).status_code, 403)
+        self.assertEqual(self.post_form(read, message_id=0).status_code, 204)
+        self.assertEqual(self.sign_in("demo-admin").get(counts).json["tickets"], 0)
+        self.assertEqual(second_admin.get(counts).json["tickets"], 1)
+        self.assertEqual(self.post_form(path + "/messages", body="Admin reply").status_code, 303)
+        self.assertEqual(self.admin.get(counts).json["tickets"], 0)
+        for body in ("Second", "Third"):
+            self.assertEqual(self.post_form(created.headers["Location"] + "/messages", client=self.member,
+                                            body=body).status_code, 303)
+        with self.app.app_context():
+            admin_reply, earlier, latest = db.session.scalars(
+                db.select(SupportMessage.id).where(SupportMessage.ticket_id == ticket_id).order_by(SupportMessage.id),
+            ).all()
+        self.assertEqual(self.admin.get(counts).json["tickets"], 1)
+        self.assertEqual(self.post_form(read, message_id=admin_reply).status_code, 404)
+        self.assertEqual(self.post_form(read, message_id=earlier).status_code, 204)
+        self.assertEqual(self.admin.get(counts).json["tickets"], 1)
+        self.assertEqual(self.post_form(read, message_id=latest).status_code, 204)
+        self.assertEqual(self.post_form(read, message_id=earlier).status_code, 204)
+        self.assertEqual(self.admin.get(counts).json["tickets"], 0)
+        self.assertEqual(second_admin.get(counts).json["tickets"], 1)
+
+        job = UUID(self.submit_job())
+        self.assertEqual(self.admin.get(counts).json["jobs"], 1)
+        self.assertEqual(self.worker_post("claim").status_code, 200)
+        self.assertEqual(self.admin.get(counts).json["jobs"], 1)
+        with self.app.app_context():
+            row = db.session.get(GenerationJob, job)
+            row.state, row.finished_at = "succeeded", database_time()
+            row.lease_expires_at = None
+            db.session.commit()
+        self.assertEqual(self.admin.get(counts).json["jobs"], 0)
+
+    def browser_origin(self):
+        server = make_server("127.0.0.1", 0, self.app, threaded=True,
+                             request_handler=self.request_handler)
+        self.addCleanup(server.server_close)
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_browser_notification_badges_update_in_two_tabs(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        origin = self.browser_origin()
+        cookie = self.admin.get_cookie(self.app.config["SESSION_COOKIE_NAME"])
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"))
+            context = browser.new_context()
+            context.add_cookies([{"name": cookie.key, "value": cookie.value, "url": origin}])
+            first, second = context.new_page(), context.new_page()
+            try:
+                first.goto(origin + "/admin/audit")
+                second.goto(origin + "/admin/dashboard")
+                for page in (first, second):
+                    expect(page.locator('[data-notification-count]')).to_have_count(2)
+                    for kind in ("tickets", "jobs"):
+                        expect(page.locator(f'[data-notification-count="{kind}"]')).to_be_hidden()
+
+                created = self.post_form("/account/support", client=self.member, subject="Poll", body="Client")
+                self.assertEqual(created.status_code, 303)
+                job_id = self.submit_job()
+                for page in (first, second):
+                    page.bring_to_front()
+                    for kind in ("tickets", "jobs"):
+                        badge = page.locator(f'[data-notification-count="{kind}"]')
+                        expect(badge).to_be_visible(timeout=12_000)
+                        expect(badge).to_have_text("1")
+
+                ticket_id = created.headers["Location"].rsplit("/", 1)[1]
+                second.goto(f"{origin}/admin/tickets/{ticket_id}")
+                expect(second.locator('[data-notification-count="jobs"]')).to_have_text("1")
+                first.bring_to_front()
+                expect(first.locator('[data-notification-count="tickets"]')).to_be_hidden(timeout=12_000)
+                expect(first).to_have_url(origin + "/admin/audit")
+                second.bring_to_front()
+                self.assertEqual(self.post_form(created.headers["Location"] + "/messages", client=self.member,
+                                                body="New while ticket is open").status_code, 303)
+                expect(second.locator('[data-notification-count="tickets"]')).to_have_text("1", timeout=12_000)
+                second.reload()
+                expect(second.locator('[data-notification-count="jobs"]')).to_have_text("1")
+                expect(second.locator('[data-notification-count="tickets"]')).to_be_hidden()
+
+                claim = self.worker_post("claim").json
+                self.assertEqual(claim["job_id"], job_id)
+                self.assertEqual(self.worker_post(f"jobs/{job_id}/complete", claim["lease_token"],
+                                                  data=OBJ, content_type="model/obj").status_code, 204)
+                for page in (first, second):
+                    page.bring_to_front()
+                    expect(page.locator('[data-notification-count="jobs"]')).to_be_hidden(timeout=12_000)
+            finally:
+                browser.close()
+
+    def test_browser_unread_ticket_rows_follow_counts_filters_and_admin(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        with self.app.app_context():
+            db.session.add(User(username="second-admin", email="second@example.invalid", role="admin",
+                                password=generate_password_hash(self.password, method="pbkdf2:sha256:1000")))
+            db.session.commit()
+        second_admin = self.sign_in("second-admin")
+        first = self.post_form("/account/support", client=self.member, subject="Open", body="First")
+        other = self.post_form("/account/support", client=self.member, subject="In progress", body="Other")
+        first_id = first.location.rsplit("/", 1)[1]
+        other_id = other.location.rsplit("/", 1)[1]
+        self.assertEqual(self.post_form(f"/admin/tickets/{other_id}/status", status="in_progress").status_code, 303)
+        origin = self.browser_origin()
+        filtered_url = origin + "/admin/tickets?status=open"
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"))
+            try:
+                def authenticated_context(client):
+                    context = browser.new_context()
+                    cookie = client.get_cookie(self.app.config["SESSION_COOKIE_NAME"])
+                    context.add_cookies([{"name": cookie.key, "value": cookie.value, "url": origin}])
+                    return context
+
+                context = authenticated_context(self.admin)
+                filtered, all_tickets = context.new_page(), context.new_page()
+                independent = authenticated_context(second_admin).new_page()
+                filtered.goto(filtered_url)
+                all_tickets.goto(origin + "/admin/tickets")
+                independent.goto(filtered_url)
+
+                def check(page, count, highlighted):
+                    page.bring_to_front()
+                    expect(page.locator('[data-notification-count="tickets"]')).to_have_text(str(count), timeout=12_000)
+                    row = page.locator(f'tr[data-ticket-id="{first_id}"]')
+                    dot = row.get_by_role("img", name="Непрочитанное обращение", include_hidden=True)
+                    if highlighted:
+                        expect(row).to_have_class("ticket-unread")
+                        expect(dot).to_be_visible()
+                        expect(row.locator(".ticket-subject")).to_have_css("font-weight", "700")
+                    else:
+                        expect(row).not_to_have_class("ticket-unread")
+                        expect(dot).to_be_hidden()
+
+                for page in (filtered, all_tickets, independent):
+                    check(page, 2, True)
+                expect(filtered.locator(f'tr[data-ticket-id="{other_id}"]')).to_have_count(0)
+                expect(all_tickets.locator(f'tr[data-ticket-id="{other_id}"]')).to_have_class("ticket-unread")
+
+                all_tickets.bring_to_front()
+                all_tickets.locator(f'tr[data-ticket-id="{first_id}"] a').first.click()
+                expect(all_tickets.locator('[data-notification-count="tickets"]')).to_have_text("1")
+                all_tickets.goto(origin + "/admin/tickets")
+                check(all_tickets, 1, False)
+                check(filtered, 1, False)
+                check(independent, 2, True)
+
+                self.assertEqual(self.post_form(first.location + "/messages", client=self.member,
+                                                body="New customer reply").status_code, 303)
+                for page in (filtered, all_tickets):
+                    check(page, 2, True)
+                expect(filtered).to_have_url(filtered_url)
+            finally:
+                browser.close()
+
+    def test_browser_notification_badges_keep_polling_when_read_request_fails(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        created = self.post_form("/account/support", client=self.member, subject="Poll", body="Client")
+        self.assertEqual(created.status_code, 303)
+        ticket_id = created.headers["Location"].rsplit("/", 1)[1]
+        origin = self.browser_origin()
+        ticket_url = f"{origin}/admin/tickets/{ticket_id}"
+        read_url = ticket_url + "/read"
+        cookie = self.admin.get_cookie(self.app.config["SESSION_COOKIE_NAME"])
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"))
+            try:
+                context = browser.new_context()
+                context.add_cookies([{"name": cookie.key, "value": cookie.value, "url": origin}])
+                page = context.new_page()
+                page.route(read_url, lambda route: route.abort())
+                page.goto(ticket_url)
+                tickets = page.locator('[data-notification-count="tickets"]')
+                jobs = page.locator('[data-notification-count="jobs"]')
+                expect(tickets).to_be_visible(timeout=12_000)
+                expect(tickets).to_have_text("1")
+                expect(jobs).to_be_hidden()
+
+                self.submit_job()
+                expect(jobs).to_be_visible(timeout=12_000)
+                expect(jobs).to_have_text("1")
+                expect(tickets).to_have_text("1")
+
+                with page.expect_response(lambda response: response.url == read_url and response.status == 204,
+                                          timeout=12_000):
+                    page.unroute(read_url)
+                expect(tickets).to_be_hidden(timeout=12_000)
+                expect(jobs).to_have_text("1")
+                expect(page).to_have_url(ticket_url)
+                self.assertEqual(self.admin.get("/admin/notifications").json, {"tickets": 0, "jobs": 1})
+            finally:
+                browser.close()
+
+    def test_landing_layout_and_navigation_in_both_languages(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        origin = self.browser_origin()
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"))
+            try:
+                context = browser.new_context(service_workers="block", reduced_motion="reduce")
+                context.route("**/*", lambda route: (
+                    route.continue_() if route.request.url.startswith(origin + "/") else route.abort()
+                ))
+                page = context.new_page()
+                page.goto(origin)
+                expect(page.locator("#preloader")).to_be_hidden()
+                for lang in ("ru", "en"):
+                    if page.locator("html").get_attribute("lang") != lang:
+                        page.locator(f'[data-action="language-{lang}"]').click()
+                    expect(page.locator("html")).to_have_attribute("lang", lang)
+                    expect(page.locator("#languageOverlay")).to_be_hidden()
+                    for width in (320, 375, 390, 768, 1024, 1920):
+                        with self.subTest(width=width, lang=lang):
+                            page.set_viewport_size({"width": width, "height": 850})
+                            page.evaluate("window.scrollTo(0, 0)")
+                            bounds = page.evaluate("""() => {
+                                const selectors = '.top-header button, .hero button, .section-title, .cta-button, .footer a';
+                                const elements = [...document.querySelectorAll(selectors)];
+                                const invalid = elements.filter(el => {
+                                    const {left, right} = el.getBoundingClientRect();
+                                    return left < -1 || right > document.documentElement.clientWidth + 1 ||
+                                        el.scrollWidth > el.clientWidth + 1;
+                                }).map(el => el.textContent.trim());
+                                const buttons = [...document.querySelectorAll('.top-header button')];
+                                const overlap = buttons.some((a, i) => buttons.slice(i + 1).some(b => {
+                                    const p = a.getBoundingClientRect(), q = b.getBoundingClientRect();
+                                    return p.left < q.right && q.left < p.right && p.top < q.bottom && q.top < p.bottom;
+                                }));
+                                return [document.documentElement.scrollWidth,
+                                    document.documentElement.clientWidth, invalid, overlap];
+                            }""")
+                            self.assertEqual(bounds, [width, width, [], False])
+                            page.locator("#features-nav").click()
+                            page.wait_for_function("""() => {
+                                const section = document.querySelector('#features').getBoundingClientRect();
+                                return section.top >= document.querySelector('.top-header').getBoundingClientRect().bottom
+                                    && section.top < window.innerHeight / 2;
+                            }""", timeout=5_000)
+                page.locator("#generate-button").click()
+                expect(page).to_have_url(origin + "/generate")
+            finally:
+                browser.close()
+
+    def test_landing_has_no_horizontal_overflow_in_chrome_mobile_emulation(self):
+        from playwright.sync_api import expect, sync_playwright
+
+        origin = self.browser_origin()
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=os.environ.get("STRUCTO_BROWSER_CHANNEL", "chrome"))
+            try:
+                context = browser.new_context(is_mobile=True, has_touch=True, device_scale_factor=3,
+                                              service_workers="block")
+                context.route("**/*", lambda route: (
+                    route.continue_() if route.request.url.startswith(origin + "/") else route.abort()
+                ))
+                context.add_init_script("""(() => {
+                    window.maxOverflow = 0;
+                    function sample() {
+                        const root = document.documentElement;
+                        if (document.body) {
+                            window.maxOverflow = Math.max(window.maxOverflow, root.scrollWidth - root.clientWidth);
+                        }
+                        requestAnimationFrame(sample);
+                    }
+                    requestAnimationFrame(sample);
+                })();""")
+                for width in (320, 375, 390, 768, 769, 1024, 1920):
+                    page = context.new_page()
+                    try:
+                        page.set_viewport_size({"width": width, "height": 650})
+                        if width == 769:
+                            page.add_init_script("""new MutationObserver((_, observer) => {
+                                if (!document.documentElement) return;
+                                document.documentElement.style.fontSize = '87.5%';
+                                observer.disconnect();
+                            }).observe(document, {childList: true});""")
+                        page.goto(origin)
+                        expect(page.locator("#preloader")).to_be_hidden()
+                        if width == 769:
+                            expect(page.locator("html")).to_have_css("font-size", "14px")
+                        for lang in ("ru", "en"):
+                            with self.subTest(width=width, lang=lang):
+                                page.locator(f'[data-action="language-{lang}"]').tap()
+                                expect(page.locator("html")).to_have_attribute("lang", lang)
+                                expect(page.locator("#languageOverlay")).to_be_hidden()
+                                page.locator("#features-nav").tap()
+                                page.wait_for_function("() => scrollY > 0")
+                                self.assertEqual(page.evaluate("""() => {
+                                    for (const element of document.querySelectorAll('main, section, footer')) {
+                                        window.scrollTo({left: 10000, top: element.offsetTop, behavior: 'instant'});
+                                        if (scrollX) return scrollX;
+                                    }
+                                    return window.maxOverflow;
+                                }"""), 0)
+                    finally:
+                        page.close()
+            finally:
+                browser.close()
+
     def test_dashboard_aggregates_real_rows_and_omits_unknown_timings(self):
         empty = self.admin.get("/admin/")
         self.assertEqual(empty.status_code, 200)

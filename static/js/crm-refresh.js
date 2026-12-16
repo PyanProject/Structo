@@ -1,12 +1,67 @@
 (() => {
     const page = document.querySelector("[data-crm-refresh]");
-    if (!page) return;
+    const navigation = document.querySelector("[data-notifications-url]");
+    if (!page && !navigation) return;
 
-    const interval = Number(page.dataset.refreshInterval) * 1000;
-    const status = page.querySelector("[data-refresh-error]");
-    const loading = page.querySelector("[data-refresh-loading]");
-    const regions = [...page.querySelectorAll("[data-refresh-region]")];
+    const interval = Number(page?.dataset.refreshInterval ?? navigation.dataset.notificationsInterval) * 1000;
+    const status = page?.querySelector("[data-refresh-error]");
+    const loading = page?.querySelector("[data-refresh-loading]");
+    const regions = [...(page?.querySelectorAll("[data-refresh-region]") ?? [])];
+    const badges = [...(navigation?.querySelectorAll("[data-notification-count]") ?? [])];
+    const ticketRows = [...document.querySelectorAll("tr[data-ticket-id]")];
+    const ticket = document.querySelector("[data-ticket-read-url]");
+    let readConfirmed = !ticket;
+    let updatingBadges = false;
     let refreshing = false;
+
+    async function refreshBadges() {
+        if (!navigation || updatingBadges) return;
+        updatingBadges = true;
+        try {
+            const options = { cache: "no-store", redirect: "error" };
+            const timeout = () => AbortSignal.timeout(interval - 1000);
+            if (!readConfirmed) {
+                try {
+                    const csrf = navigation.querySelector("[data-crm-logout]").elements.csrf_token.value;
+                    const read = await fetch(ticket.dataset.ticketReadUrl, {
+                        ...options, signal: timeout(), method: "POST",
+                        headers: { "X-CSRF-Token": csrf },
+                        body: new URLSearchParams({ message_id: ticket.dataset.messageId }),
+                    });
+                    readConfirmed = read.status === 204;
+                } catch {
+                    // Retry the read confirmation on the next poll and fetch counts now.
+                }
+            }
+            const url = new URL(navigation.dataset.notificationsUrl, location.href);
+            for (const row of ticketRows) url.searchParams.append("ticket_id", row.dataset.ticketId);
+            const response = await fetch(url, { ...options, signal: timeout() });
+            if (!response.ok) return;
+            const counts = await response.json();
+            if (!counts || badges.some(badge => {
+                const count = counts[badge.dataset.notificationCount];
+                return !Number.isSafeInteger(count) || count < 0;
+            })) return;
+            if (ticketRows.length) {
+                if (!Array.isArray(counts.unread_ticket_ids)) return;
+                const unread = new Set(counts.unread_ticket_ids);
+                for (const row of ticketRows) {
+                    const highlighted = unread.has(Number(row.dataset.ticketId));
+                    row.classList.toggle("ticket-unread", highlighted);
+                    row.querySelector(".ticket-unread-dot").hidden = !highlighted;
+                }
+            }
+            for (const badge of badges) {
+                const count = counts[badge.dataset.notificationCount];
+                badge.textContent = String(count);
+                badge.hidden = count === 0;
+            }
+        } catch {
+            // The next poll retries; retain the last successfully loaded counts.
+        } finally {
+            updatingBadges = false;
+        }
+    }
 
     function updateRegions(updatedPage) {
         const updates = new Map([...updatedPage.querySelectorAll("[data-refresh-region]")]
@@ -33,8 +88,8 @@
         }
     }
 
-    async function refresh() {
-        if (refreshing) return;
+    async function refreshPage() {
+        if (!page || refreshing) return;
         refreshing = true;
         loading.textContent = "Обновление данных…";
         const controller = new AbortController();
@@ -62,8 +117,13 @@
         }
     }
 
+    function refresh() {
+        if (document.hidden) return;
+        refreshBadges();
+        refreshPage();
+    }
+
     window.setInterval(refresh, interval);
-    document.addEventListener("visibilitychange", () => {
-        if (!document.hidden) refresh();
-    });
+    document.addEventListener("visibilitychange", refresh);
+    if (!document.hidden) refreshBadges();
 })();

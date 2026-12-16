@@ -12,7 +12,10 @@
     <aside class="sidebar">
         <a class="brand" href="{{ url_for('crm.dashboard') }}">Structo <span>CRM</span></a>
         <button class="menu-toggle" type="button" aria-controls="crm-navigation" aria-expanded="true" hidden>Меню</button>
-        <nav id="crm-navigation" aria-label="Разделы CRM">
+        <nav id="crm-navigation" aria-label="Разделы CRM"
+             {% if g.user and g.user.role == 'admin' %}
+             data-notifications-url="{{ url_for('crm.notifications') }}"
+             data-notifications-interval="{{ crm_refresh_interval }}"{% endif %}>
             {% for endpoint, label, related in [
                 ('dashboard', 'Обзор', []),
                 ('users', 'Пользователи', ['user_detail', 'assign_tariff', 'add_note', 'open_ticket', 'change_ticket_status']),
@@ -23,7 +26,13 @@
             ] %}
                 <a href="{{ url_for('crm.' ~ endpoint) }}"
                    {% if request.endpoint == 'crm.' ~ endpoint %}aria-current="page"
-                   {% elif request.blueprint == 'crm' and request.endpoint[4:] in related %}aria-current="location"{% endif %}>{{ label }}</a>
+                   {% elif request.blueprint == 'crm' and request.endpoint[4:] in related %}aria-current="location"{% endif %}>
+                    {{ label }}
+                    {% if endpoint in ('jobs', 'tickets') %}
+                        <span class="nav-count" data-notification-count="{{ endpoint }}"
+                              title="{{ 'Непрочитанные обращения' if endpoint == 'tickets' else 'Активные задачи' }}" hidden></span>
+                    {% endif %}
+                </a>
             {% endfor %}
             <a class="site-link" href="{{ url_for('index') }}">Возврат на основной сайт</a>
             {% if g.user and g.user.role == 'admin' %}
@@ -51,6 +60,6 @@
         </main>
     </div>
     <script defer src="{{ url_for('static', filename='js/crm-layout.js') }}"></script>
-    {% if refresh_url %}<script defer src="{{ url_for('static', filename='js/crm-refresh.js') }}"></script>{% endif %}
+    {% if g.user and g.user.role == 'admin' %}<script defer src="{{ url_for('static', filename='js/crm-refresh.js') }}"></script>{% endif %}
 </body>
 </html>

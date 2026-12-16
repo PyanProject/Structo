@@ -18,8 +18,11 @@
                 <thead><tr><th scope="col">Номер</th><th scope="col">Пользователь</th><th scope="col">Тема</th><th scope="col">Статус</th><th scope="col">Создано</th><th scope="col">Последнее сообщение</th></tr></thead>
                 <tbody>
                     {% for ticket, username in rows %}
-                        <tr>
-                            <td><a href="{{ url_for('crm.ticket_detail', ticket_id=ticket.id) }}">№{{ ticket.id }}</a></td>
+                        <tr data-ticket-id="{{ ticket.id }}">
+                            <td>
+                                <span class="ticket-unread-dot" role="img" aria-label="Непрочитанное обращение" hidden></span>
+                                <a href="{{ url_for('crm.ticket_detail', ticket_id=ticket.id) }}">№{{ ticket.id }}</a>
+                            </td>
                             <td><a href="{{ url_for('crm.user_detail', user_id=ticket.customer_id) }}">{{ username }}</a></td>
                             <td class="ticket-subject">{{ ticket.subject }}</td>
                             <td>{{ ticket_label(ticket.status) }}</td>

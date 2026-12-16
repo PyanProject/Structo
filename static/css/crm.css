@@ -22,6 +22,16 @@
 * { box-sizing: border-box; }
 .ticket-subject,
 .ticket-detail { overflow-wrap: anywhere; }
+.ticket-unread > td { background: #261e36; }
+.ticket-unread .ticket-subject { font-weight: 700; }
+.ticket-unread-dot {
+    display: inline-block;
+    width: .5rem;
+    height: .5rem;
+    margin-inline-end: .25rem;
+    border-radius: 50%;
+    background: var(--brand);
+}
 .ticket-detail .support-thread { list-style: none; padding: 0; display: grid; gap: .75rem; }
 .ticket-detail .support-message { padding: .75rem; border-inline-start: 3px solid var(--control-border); background: var(--sidebar); }
 .ticket-detail .support-message-admin { border-inline-start-color: var(--brand); }
@@ -43,6 +53,19 @@ body { margin: 0; display: grid; grid-template-columns: 15rem minmax(0, 1fr); mi
 .brand span { font-size: .8rem; color: var(--link); }
 .sidebar nav { display: grid; gap: .35rem; margin-top: 1.5rem; }
 .sidebar nav a { padding: .6rem .75rem; border-radius: var(--radius); text-decoration: none; }
+.nav-count {
+    display: inline-block;
+    min-width: 1.5rem;
+    margin-inline-start: .25rem;
+    padding: 0 .35rem;
+    border-radius: 1rem;
+    background: var(--panel);
+    border: 1px solid var(--control-border);
+    color: var(--link);
+    text-align: center;
+    font-size: .8rem;
+    font-variant-numeric: tabular-nums;
+}
 .sidebar nav a:hover, .sidebar [aria-current] { background: var(--panel); color: var(--text); }
 .sidebar [aria-current] { box-shadow: inset 3px 0 var(--brand); font-weight: 650; }
 .site-link { margin-top: 1rem; }

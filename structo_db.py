@@ -113,6 +113,13 @@ class SupportMessage(db.Model):
     )
 
 
+class SupportTicketRead(db.Model):
+    admin_id = db.Column(db.Integer, db.ForeignKey("user.id", ondelete="CASCADE"), primary_key=True)
+    ticket_id = db.Column(db.Integer, db.ForeignKey("support_ticket.id", ondelete="CASCADE"), primary_key=True)
+    # Zero represents the customer-authored opening message stored on the ticket itself.
+    message_id = db.Column(db.Integer, nullable=False)
+
+
 class DownloadedFile(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)

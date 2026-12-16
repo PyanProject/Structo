@@ -4,7 +4,10 @@
 {% block title %}Обращение №{{ ticket.id }}{% endblock %}
 {% block content %}
     <p><a href="{{ url_for('crm.tickets') }}">Все обращения</a></p>
-    <section class="ticket-detail">
+    <section class="ticket-detail"
+             {% if request.method == 'GET' and last_customer_message_id is not none %}
+             data-ticket-read-url="{{ url_for('crm.ticket_read', ticket_id=ticket.id) }}"
+             data-message-id="{{ last_customer_message_id }}"{% endif %}>
         <h2>{{ ticket.subject }}</h2>
         <p>Клиент <a href="{{ url_for('crm.user_detail', user_id=customer.id) }}">{{ customer.username }}</a></p>
         <p>{{ ticket_label(ticket.status) }} · Создано {{ timestamp(ticket.created_at) }}</p>

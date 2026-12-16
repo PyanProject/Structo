@@ -4,11 +4,12 @@ from uuid import UUID
 
 from flask import Blueprint, abort, g, jsonify, redirect, render_template, request, url_for
 from sqlalchemy import case, func, literal, literal_column, null, union_all
+from sqlalchemy.dialects.postgresql import insert
 
 import generation_queue as queue
 from structo_db import (
-    AuditEvent, CustomerNote, GenerationError, GenerationJob, Subscription, SupportMessage, SupportTicket, Tariff, User,
-    WorkerHeartbeat, db,
+    AuditEvent, CustomerNote, GenerationError, GenerationJob, Subscription, SupportMessage, SupportTicket,
+    SupportTicketRead, Tariff, User, WorkerHeartbeat, db,
 )
 from support import (TICKET_STATES, TICKET_TRANSITIONS, add_reply, check_fields, form_text, get_ticket,
                      reply_fields, thread, ticket_fields)
@@ -37,6 +38,11 @@ AUDIT_FIELDS = {
     "crm_ticket_replied": {"customer_id": int},
     "crm_job_retried": {"previous_attempts": int, "last_error": tuple(ERROR_DETAILS)},
 }
+
+
+@crm.context_processor
+def crm_refresh_settings():
+    return {"crm_refresh_interval": REFRESH_INTERVAL}
 
 
 @crm.errorhandler(400)
@@ -84,6 +90,39 @@ def visible_audit_details(event):
 
 def user_redirect(user_id):
     return redirect(url_for("crm.user_detail", user_id=user_id), code=303)
+
+
+@crm.get("/notifications")
+def notifications():
+    visible_ids = request.args.getlist("ticket_id", type=int)
+    if len(visible_ids) > 30 or any(not 1 <= ticket_id <= 2**31 - 1 for ticket_id in visible_ids):
+        abort(400)
+    newer_customer_reply = db.select(SupportMessage.id).where(
+        SupportMessage.ticket_id == SupportTicket.id,
+        SupportMessage.author_role == "customer",
+        SupportMessage.id > func.coalesce(SupportTicketRead.message_id, -1),
+    ).correlate(SupportTicket, SupportTicketRead).exists()
+    unread_tickets = (
+        db.select(func.count()).select_from(SupportTicket)
+        .outerjoin(SupportTicketRead, (SupportTicketRead.ticket_id == SupportTicket.id)
+                   & (SupportTicketRead.admin_id == g.user.id))
+        .where(((SupportTicket.author_role == "customer") & SupportTicketRead.message_id.is_(None))
+               | newer_customer_reply)
+    )
+    active_jobs = db.select(func.count()).select_from(GenerationJob).where(
+        GenerationJob.state.in_(queue.ACTIVE_STATES),
+    )
+    if visible_ids:
+        counts = unread_tickets.add_columns(
+            func.array_agg(SupportTicket.id).filter(SupportTicket.id.in_(visible_ids)),
+            active_jobs.scalar_subquery(),
+        )
+        unread, unread_visible, active = db.session.execute(counts).one()
+        return jsonify(tickets=unread, jobs=active, unread_ticket_ids=unread_visible or [])
+    unread, active = db.session.execute(db.select(
+        unread_tickets.scalar_subquery(), active_jobs.scalar_subquery(),
+    )).one()
+    return jsonify(tickets=unread, jobs=active)
 
 
 @crm.get("/")
@@ -320,7 +359,13 @@ def tickets():
 
 def render_ticket(ticket, *, error=None, status_error=None, body=""):
     customer = db.session.get(User, ticket.customer_id)
-    return render_template("crm/ticket.html", ticket=ticket, customer=customer, messages=thread(ticket),
+    messages = thread(ticket)
+    last_customer_message_id = max(
+        (message.id for message in messages if message.author_role == "customer"),
+        default=0 if ticket.author_role == "customer" else None,
+    )
+    return render_template("crm/ticket.html", ticket=ticket, customer=customer, messages=messages,
+                           last_customer_message_id=last_customer_message_id,
                            transitions=TICKET_TRANSITIONS[ticket.status], error=error,
                            status_error=status_error, body=body)
 
@@ -328,6 +373,34 @@ def render_ticket(ticket, *, error=None, status_error=None, body=""):
 @crm.get("/tickets/<int:ticket_id>")
 def ticket_detail(ticket_id):
     return render_ticket(get_ticket(ticket_id))
+
+
+@crm.post("/tickets/<int:ticket_id>/read")
+def ticket_read(ticket_id):
+    ticket = get_ticket(ticket_id)
+    check_fields("message_id")
+    value = request.form.get("message_id", "")
+    if not value.isascii() or not value.isdecimal() or len(value) > 10 or int(value) > 2**31 - 1:
+        abort(400, description="Укажите корректный ID сообщения.")
+    message_id = int(value)
+    if message_id == 0:
+        if ticket.author_role != "customer":
+            abort(404)
+    elif db.session.scalar(db.select(SupportMessage.id).where(
+        SupportMessage.id == message_id, SupportMessage.ticket_id == ticket.id,
+        SupportMessage.author_role == "customer",
+    )) is None:
+        abort(404)
+    # Replies in each ticket are inserted under its row lock. Their IDs advance
+    # in order, and a delayed tab must never move the read position backwards.
+    mark = insert(SupportTicketRead).values(admin_id=g.user.id, ticket_id=ticket.id, message_id=message_id)
+    db.session.execute(mark.on_conflict_do_update(
+        index_elements=[SupportTicketRead.admin_id, SupportTicketRead.ticket_id],
+        set_={"message_id": mark.excluded.message_id},
+        where=SupportTicketRead.message_id < mark.excluded.message_id,
+    ))
+    db.session.commit()
+    return "", 204
 
 
 @crm.post("/tickets/<int:ticket_id>/messages")
