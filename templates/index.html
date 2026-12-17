@@ -5,7 +5,6 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Structo | Генерация 3D-моделей</title>
     
-    <!-- Обновляем favicon с корректным URL-кодированием -->
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 24 24' fill='none' stroke='%236c43ff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z'%3E%3C/path%3E%3Cpolyline points='7.5 4.21 12 6.81 16.5 4.21'%3E%3C/polyline%3E%3Cpolyline points='7.5 19.79 7.5 14.6 3 12'%3E%3C/polyline%3E%3Cpolyline points='21 12 16.5 14.6 16.5 19.79'%3E%3C/polyline%3E%3Cpolyline points='3.27 6.96 12 12.01 20.73 6.96'%3E%3C/polyline%3E%3Cline x1='12' y1='22.08' x2='12' y2='12'%3E%3C/line%3E%3C/svg%3E">
     
     <link rel="alternate icon" type="image/png" href="favicon.png">
@@ -43,7 +42,7 @@
         }
 
         body.language-transition {
-            background-color: rgb(0, 0, 0); /* Изменено на полностью черный цвет */
+            background-color: rgb(0, 0, 0);
         }
 
         .container {
@@ -176,7 +175,6 @@
             padding: 120px 0;
         }
 
-        /* Добавляем стили для градиентной линии */
         .hero::after {
             content: '';
             position: absolute;
@@ -683,29 +681,6 @@
             transition: transform var(--transition-medium);
         }
 
-        .play-button {
-            position: absolute;
-            top: 50%;
-            left: 50%;
-            transform: translate(-50%, -50%);
-            width: 80px;
-            height: 80px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            border-radius: 50%;
-            background: rgba(0, 0, 0, 0.6);
-            backdrop-filter: blur(5px);
-            color: white;
-            cursor: pointer;
-            transition: all var(--transition-fast);
-        }
-
-        .play-button:hover {
-            transform: translate(-50%, -50%) scale(1.1);
-            background: rgba(108, 67, 255, 0.8);
-        }
-
         /* CTA Section styles */
         .cta-section {
             position: relative;
@@ -714,7 +689,6 @@
             overflow: hidden;
         }
 
-        /* Добавляем градиентную линию после секции generate */
         .cta-section::after {
             content: '';
             position: absolute;
@@ -1215,7 +1189,6 @@
             margin-left: 0.5rem; /* Небольшой отступ для выравнивания */
         }
 
-        /* Добавляем новую анимацию для вращения */
         @keyframes rotate360 {
             from {
                 transform: rotate(0deg);
@@ -1225,7 +1198,6 @@
             }
         }
 
-        /* Обновляем стили для loader-logo */
         .loader-logo {
             transition: all 1.2s cubic-bezier(0.16, 1, 0.3, 1);
             position: absolute;
@@ -1248,11 +1220,10 @@
             transform: translateY(0) translateX(0) scale(0.6);
         }
 
-        /* Обновляем стили для статичного логотипа */
         .static-logo {
             position: absolute;
-            top: 1rem; /* Изменено с 1.8rem */
-            left: 1rem; /* Изменено с 3rem */
+            top: 1rem;
+            left: 1rem;
             transform: scale(0.6);
             opacity: 0;
             transition: opacity 0.3s ease;
@@ -1265,7 +1236,6 @@
             transform: translateY(0) translateX(0) scale(0.6) !important;
         }
 
-        /* Добавляем стили для оверлея затемнения */
         .language-transition-overlay {
             position: fixed;
             top: 0;
@@ -1296,7 +1266,6 @@
             visibility: visible;
         }
 
-        /* Добавляем стили для начальных линий */
         .initial-line {
             position: fixed;
             top: 0;
@@ -1395,7 +1364,6 @@
             height: 100%;
         }
 
-        /* Добавляем стили для анимации заголовка */
         #about-title {
             opacity: 0;
             transform: translateX(-100px);
@@ -1458,13 +1426,11 @@
     <script src="{{ url_for('static', filename='js/structo.js') }}"></script>
 </head>
 <body>
-    <!-- Добавляем оверлей для анимации смены языка -->
     <div class="language-transition-overlay" id="languageOverlay"></div>
     
     <!-- Header -->
     <header class="top-header">
         <div class="logo">
-            <!-- Удаляем текстовый заголовок, логотип будет перемещаться сюда -->
             <div id="header-logo-container"></div>
         </div>
         <div class="nav-buttons">
@@ -1847,9 +1813,6 @@
                 footerAPI: "API",
                 footerRights: "Все права защищены.",
                 
-                // Дополнительные тексты
-                demoVideoAlert: "Здесь будет показано демо-видео работы платформы",
-                
                 // Альтернативные тексты изображений
                 modelPreviewAlt: "3D модель куба",
                 demoPreviewAlt: "Демонстрация работы Structo"
@@ -1913,9 +1876,6 @@
                 footerAPI: "API",
                 footerRights: "All rights reserved.",
                 
-                // Additional texts
-                demoVideoAlert: "Here will be a demo video of the platform's operation",
-                
                 // Альтернативные тексты изображений
                 modelPreviewAlt: "3D cube model",
                 demoPreviewAlt: "Structo platform demonstration"
@@ -1932,9 +1892,7 @@
             // Ждем, пока линия дойдет до середины экрана для смены языка
             setTimeout(() => {
                 const t = translations[lang];
-                console.log(lang);
                 
-                // Существующий код смены языка
                 document.getElementById('html-document').setAttribute('lang', lang);
                 localStorage.setItem('preferredLanguage', lang);
                 
@@ -2278,13 +2236,6 @@
             step.style.transitionDelay = `${0.2 * index}s`;
         });
         
-        // Обработка клика на кнопку воспроизведения
-        document.querySelector('.play-button')?.addEventListener('click', function() {
-            // Получаем текущий активный язык
-            const currentLang = document.getElementById('html-document').getAttribute('lang') || 'ru';
-            alert(translations[currentLang].demoVideoAlert);
-        });
-        
         // Добавление эффекта hover на карточки и кнопки
         document.querySelectorAll('.feature-card, .primary-button, .secondary-button').forEach(elem => {
             elem.addEventListener('mouseenter', function() {
@@ -2301,16 +2252,13 @@
 
             const data = await response.json();
             setLanguage(data.lang, false);
-            console.log("Текущий язык: " + data.lang);
         }
 
         async function saveCurrentLanguage(lang) {
             const response = await structoPost('/set_language', {
                 body: JSON.stringify({ lang: lang })
             });
-            console.log("Изменены языковые настройки на "+lang);
-            const data = await response.json();
-            console.log("Язык на сервере: ", data.lang);
+            await response.json();
         }
     </script>
 </body>

@@ -60,7 +60,6 @@ document.addEventListener('DOMContentLoaded', function() {
     // Показываем случайную идею для промпта
     showRandomIdea();
 
-    // Функция для получения текущего языка при загрузке страницы
     getCurrentLanguage();
 
     const loader = document.getElementById('loader-overlay');
@@ -453,8 +452,6 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
     
     function attemptLoad() {
         if (sequence !== modelLoadSequence) return;
-        console.log(`Попытка загрузки модели ${retries + 1}/${maxRetries + 1}`);
-        console.log('URL модели для загрузки:', modelUrl);
         
         const generated = GeneratedOBJLoader.matches(modelUrl);
         const loader = generated ? new GeneratedOBJLoader() : new CustomOBJLoader();
@@ -470,7 +467,6 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                     disposeModel(object);
                     return;
                 }
-                console.log('Модель успешно загружена');
                 
                 // Удаляем старую модель, если есть
                 removeLoadedModel();
@@ -491,7 +487,6 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                     if (child instanceof THREE.Mesh) {
                         // Проверяем наличие вершинных цветов
                         if (child.geometry.hasAttribute('color')) {
-                            console.log('Обнаружены вершинные цвета, применяем их');
                             const material = new THREE.MeshPhongMaterial({
                                 vertexColors: true,
                                 specular: 0x111111,
@@ -499,7 +494,6 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                             });
                             child.material = material;
                         } else {
-                            console.log('Вершинные цвета не обнаружены, применяем стандартный материал');
                             const material = new THREE.MeshPhongMaterial({
                                 color: 0xaaaaaa,
                                 specular: 0x111111,
@@ -526,7 +520,6 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 // Сбрасываем камеру
                 resetCamera();
                 
-                // Обновляем рендер
                 renderer.render(scene, camera);
                 
                 // Скрываем сообщение об ошибке
@@ -548,10 +541,8 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 }
                 
             },
-            // Обработчик прогресса
-            (xhr) => {
-                console.log(`${(xhr.loaded / xhr.total * 100).toFixed(2)}% загружено`);
-            },
+
+            undefined,
             // Обработчик ошибок
             (error) => {
                 if (sequence !== modelLoadSequence) return;
@@ -559,7 +550,6 @@ function loadModelWithRetry(modelUrl, maxRetries = 3) {
                 
                 if (retries < maxRetries) {
                     retries++;
-                    console.log(`Повторная попытка ${retries}/${maxRetries}`);
                     setTimeout(attemptLoad, 3000);
                 } else {
                     console.error('Превышено число попыток загрузки модели');
@@ -610,7 +600,6 @@ function downloadModel() {
         sequence === modelLoadSequence && modelUrl === loadedModelUrl);
 }
 
-// Функция для отображения ошибки
 function showError(message) {
     const errorMessage = document.getElementById('error-message');
     errorMessage.textContent = message;
@@ -733,7 +722,7 @@ const translations = {
         downloadButton: "Скачать 3D модель",
         profileButton: "Личный кабинет",
         logoutButton: "Выйти",
-        searchPlaceholder: "Введите промпт...",
+        searchPlaceholder: "Описание модели",
         generateButton: "Генерировать",
         accountLink: "Аккаунт",
         modalTitle: "Вход",
@@ -751,7 +740,7 @@ const translations = {
         downloadButton: "Download 3D Model",
         profileButton: "Profile",
         logoutButton: "Logout",
-        searchPlaceholder: "Enter prompt...",
+        searchPlaceholder: "Model description",
         generateButton: "Generate",
         accountLink: "Account",
         modalTitle: "Login",
@@ -764,9 +753,7 @@ const translations = {
     }
 };
 
-// Функция для установки языка
 function setLanguage(lang, persist = true) {
-    console.log('[DEBUG] Смена языка на:', lang);
     const t = translations[lang] || translations.ru;
     globallang = lang;
     document.documentElement.lang = lang;
@@ -774,9 +761,7 @@ function setLanguage(lang, persist = true) {
         document.getElementById('error-message').textContent = artifactSizeErrorMessage();
     }
     renderGeneratorStatus();
-    console.log("Установлен язык в глобальную переменную: " + globallang);
     
-    // Обновляем тексты
     document.getElementById('idea-label').textContent = t.ideaLabel;
     document.getElementById('idea-text').textContent = t.ideaText;
     
@@ -804,7 +789,6 @@ function setLanguage(lang, persist = true) {
     if (profileButton) profileButton.textContent = t.profileButton;
     if (logoutButton) logoutButton.textContent = t.logoutButton;
     
-    // Обновляем ссылку на аккаунт
     const accountLink = document.getElementById('account-link');
     if (accountLink && accountLink.dataset.authenticated !== 'true') accountLink.textContent = t.accountLink;
 
@@ -828,12 +812,12 @@ function openRecoveryModal() {
     if (globallang == "ru") {
         document.getElementById('password-recovery-title').textContent = "Восстановление пароля";
         document.getElementById('password-recovery-message').textContent = "Введите ваш никнейм для восстановления пароля";
-        document.getElementById('recovery-username').placeholder = "Никнейм";
+        document.getElementById('recovery-username').placeholder = "Логин";
         document.getElementById('password-recovery-button').textContent = "Восстановить пароль";
     }   else {
         document.getElementById('password-recovery-title').textContent = "Password recovery";
         document.getElementById('password-recovery-message').textContent = "Enter your nickname to recover your password";
-        document.getElementById('recovery-username').placeholder = "Nickname";
+        document.getElementById('recovery-username').placeholder = "Username";
         document.getElementById('password-recovery-button').textContent = "Recover password";
     }
 }

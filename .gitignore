@@ -1,5 +1,10 @@
 venv/
-modelit/venv
+.venv/
+.pytest_cache/
+
+.env
+.env.*
+!.env.example
 ModelNet40/
 CoolDataset/
 

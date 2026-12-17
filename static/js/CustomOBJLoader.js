@@ -1,7 +1,6 @@
 // Расширенный загрузчик OBJ для поддержки вершинных цветов
 class CustomOBJLoader extends THREE.OBJLoader {
     parse(text) {
-        // Вызываем оригинальный парсер
         const object = super.parse(text);
         
         // Проверяем, содержит ли OBJ файл вершинные цвета
@@ -12,9 +11,7 @@ class CustomOBJLoader extends THREE.OBJLoader {
         });
         
         if (hasVertexColors) {
-            console.log('Обнаружены вершинные цвета в OBJ файле, применяем их');
             
-            // Обрабатываем все меши в объекте
             object.traverse((child) => {
                 if (child instanceof THREE.Mesh) {
                     // Создаем буфер для цветов

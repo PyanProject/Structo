@@ -1,4 +1,3 @@
-// Функции для страницы личного кабинета
 // Словарь переводов для личного кабинета
 const accountTranslations = {
     ru: {
@@ -71,7 +70,6 @@ const accountTranslations = {
     }
 };
 
-// Функция для установки языка на странице личного кабинета
 function setAccountLanguage(lang) {
     accountLang = lang;
     document.documentElement.lang = lang;
@@ -135,7 +133,6 @@ function setAccountLanguage(lang) {
 // Для этого определяем глобальную переменную accountLang
 let accountLang = document.documentElement.lang || 'ru';
 
-// Функция для смены языка (например, по кнопке)
 function changeAccountLanguage(lang) {
     setAccountLanguage(lang);
     saveCurrentLanguage(lang);
@@ -146,7 +143,6 @@ setAccountLanguage(accountLang);
 
 getCurrentLanguage();
 
-// Ждем загрузку DOM
 document.addEventListener('DOMContentLoaded', function() {
     // Скрываем лоадер после загрузки страницы
     const loaderOverlay = document.getElementById('loader-overlay');
@@ -159,7 +155,6 @@ document.addEventListener('DOMContentLoaded', function() {
     // Проверка авторизации
     checkAuthStatus();
 
-    // Инициализация вкладок
     initTabs();
 
     // Загружаем данные пользователя
@@ -229,12 +224,12 @@ function openRecoveryModal() {
     if (accountLang == "ru") {
         document.getElementById('rec-title').textContent = "Восстановление пароля";
         document.getElementById('rec-msg').textContent = "Введите ваш никнейм для восстановления пароля";
-        document.getElementById('recovery-username').placeholder = "Никнейм";
+        document.getElementById('recovery-username').placeholder = "Логин";
         document.getElementById('rec-btn').textContent = "Восстановить пароль";
     }   else {
         document.getElementById('rec-title').textContent = "Password recovery";
         document.getElementById('rec-msg').textContent = "Enter your nickname to recover your password";
-        document.getElementById('recovery-username').placeholder = "Nickname";
+        document.getElementById('recovery-username').placeholder = "Username";
         document.getElementById('rec-btn').textContent = "Recover password";
     }
     
@@ -242,7 +237,6 @@ function openRecoveryModal() {
     //document.getElementById('modal-overlay').style.display = 'none';
 }
 
-// Инициализация вкладок
 function initTabs() {
     const tabButtons = document.querySelectorAll('button[data-tab]');
     const tabPanes = document.querySelectorAll('.tab-pane');
@@ -533,14 +527,11 @@ async function getCurrentLanguage() {
 
     const data = await response.json();
     setAccountLanguage(data.lang);
-    console.log("Текущий язык: " + data.lang);
 }
 
 async function saveCurrentLanguage(lang) {
     const response = await structoPost('/set_language', {
         body: JSON.stringify({ lang: lang })
     });
-    console.log("Изменены языковые настройки на "+lang);
-    const data = await response.json();
-    console.log("Язык на сервере: ", data.lang);
+    await response.json();
 }

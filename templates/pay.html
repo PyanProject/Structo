@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Structo - Оплата подписки</title>
+    <title>Structo — Оплата недоступна</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='subscriptions.css') }}">
     <style>
@@ -57,11 +57,11 @@
         </header>
         <main class="main-content">
             <div class="pay-container">
-                <div class="pay-title">Оплата подписки</div>
+                <div class="pay-title">Оплата недоступна</div>
                 <div class="pay-tariff">
                     {% if plan == 'pro' %}Профессиональный тариф (499₽/мес){% elif plan == 'business' %}Бизнес тариф (1999₽/мес){% else %}Тариф не выбран{% endif %}
                 </div>
-                <div class="pay-info">Оплата отключена в локальной версии.</div>
+                <div class="pay-info">В локальной версии Structo оплатить подписку нельзя.</div>
                 <a href="/subscriptions" class="back-btn">Назад к тарифам</a>
             </div>
         </main>

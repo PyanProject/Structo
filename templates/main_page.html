@@ -6,12 +6,10 @@
     <title>Structo - Генерация 3D-моделей</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
 
-<!-- Обновляем favicon с корректным URL-кодированием -->
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='48' height='48' viewBox='0 0 24 24' fill='none' stroke='%236c43ff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z'%3E%3C/path%3E%3Cpolyline points='7.5 4.21 12 6.81 16.5 4.21'%3E%3C/polyline%3E%3Cpolyline points='7.5 19.79 7.5 14.6 3 12'%3E%3C/polyline%3E%3Cpolyline points='21 12 16.5 14.6 16.5 19.79'%3E%3C/polyline%3E%3Cpolyline points='3.27 6.96 12 12.01 20.73 6.96'%3E%3C/polyline%3E%3Cline x1='12' y1='22.08' x2='12' y2='12'%3E%3C/line%3E%3C/svg%3E">
         
     <link rel="alternate icon" href="{{ url_for('static', filename='pictures/mfavicon.ico') }}">
 
-    <!-- Подключаем библиотеки Three.js -->
     <script src="{{ url_for('static', filename='vendor/three.min.js') }}"></script>
     <script src="{{ url_for('static', filename='vendor/OBJLoader.js') }}"></script>
     <script src="{{ url_for('static', filename='vendor/OrbitControls.js') }}"></script>
@@ -39,7 +37,6 @@
         </div>
     </div>
     <div class="page-container">
-        <!-- Шапка сайта -->
         <header class="header">
             <div class="logo">
                 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="url(#logo-gradient)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -68,7 +65,6 @@
             </div>
         </header>
 
-        <!-- Основной контент -->
         <main class="main-content">
             <!-- Градиентный фон -->
             <div class="gradient-background">
@@ -77,9 +73,8 @@
                 <div class="gradient-blob blob-3"></div>
     </div>
 
-            <!-- Строка поиска/ввода промпта -->
             <div class="search-bar">
-                <input id="search-input" class="text-input" type="text" aria-label="{{ 'Model prompt' if lang == 'en' else 'Описание модели' }}" placeholder="Введите промпт...">
+                <input id="search-input" class="text-input" type="text" aria-label="{{ 'Model prompt' if lang == 'en' else 'Описание модели' }}" placeholder="Описание модели">
                 <button id="generate-button" class="btn-circle" type="button" aria-label="{{ 'Generate model' if lang == 'en' else 'Создать модель' }}"{% if g.user %} disabled{% endif %}>
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -181,7 +176,7 @@
         <h3 id="error-message-modal-recovery">Пароли не совпадают</h3>
         <h3 id="correct-message-modal-recovery">Пароль изменен успешно</h3>
         <p class="password-recovery-message" id="password-recovery-message">Введите ваш никнейм для восстановления пароля</p>
-        <input type="text" id="recovery-username" class="password-recovery-input" placeholder="Никнейм">
+        <input type="text" id="recovery-username" class="password-recovery-input" placeholder="Логин">
         <button class="password-recovery-button" id="password-recovery-button" data-action="submit-recovery">Восстановить пароль</button>
     </div>
 </div>

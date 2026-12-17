@@ -93,7 +93,6 @@ document.addEventListener('DOMContentLoaded', function() {
         .then(r => r.json())
         .then(data => {
             const subscription = data.subscription || 1;
-            console.log(subscription);
 
             // Массив кнопок и их соответствие тарифу
             const btns = [
@@ -144,14 +143,11 @@ async function getCurrentLanguage() {
 
     const data = await response.json();
     setSubsLanguage(data.lang, false);
-    console.log("Текущий язык: " + data.lang);
 }
 
 async function saveCurrentLanguage(lang) {
     const response = await structoPost('/set_language', {
         body: JSON.stringify({ lang: lang })
     });
-    console.log("Изменены языковые настройки на "+lang);
-    const data = await response.json();
-    console.log("Язык на сервере: ", data.lang);
+    await response.json();
 }

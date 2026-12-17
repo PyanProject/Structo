@@ -37,7 +37,6 @@ const promptGuideTranslationsW = {
 getCurrentLanguage();
 // Function to set the language
 function setLanguage(lang, persist = true) {
-    console.log('[DEBUG] Changing language to:', lang);
     const t = promptGuideTranslationsW[lang];
     
     // Update page title
@@ -125,14 +124,11 @@ async function getCurrentLanguage() {
 
     const data = await response.json();
     setLanguage(data.lang, false);
-    console.log("Текущий язык: " + data.lang);
 }
 
 async function saveCurrentLanguage(lang) {
     const response = await structoPost('/set_language', {
         body: JSON.stringify({ lang: lang })
     });
-    console.log("Изменены языковые настройки на "+lang);
-    const data = await response.json();
-    console.log("Язык на сервере: ", data.lang);
+    await response.json();
 }
